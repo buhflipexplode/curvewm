@@ -1,0 +1,4 @@
+curvewm
+curvewm-x11
+*-protocol.h
+*.o

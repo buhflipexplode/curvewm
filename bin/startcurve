@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# startcurve - Launch the Curve Linux Wayland desktop session (curvewm).
+set -eu
+
+uid=$(id -u)
+: "${XDG_RUNTIME_DIR:=/run/user/$uid}"
+export XDG_RUNTIME_DIR
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+: "${LIBSEAT_BACKEND:=seatd}"
+: "${XDG_SESSION_TYPE:=wayland}"
+: "${XDG_CURRENT_DESKTOP:=curvewm}"
+: "${TERMINAL:=foot}"
+: "${MENU:=fuzzel}"
+: "${WLR_NO_HARDWARE_CURSORS:=1}"
+export LIBSEAT_BACKEND XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU WLR_NO_HARDWARE_CURSORS
+
+if [ $# -gt 0 ]; then
+	exec curvewm "$@"
+fi
+
+if [ -x /etc/curve-welcome.sh ]; then
+	exec curvewm -s "foot /etc/curve-welcome.sh"
+fi
+exec curvewm -s "$TERMINAL"

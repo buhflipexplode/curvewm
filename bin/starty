@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# starty - Launch the Curve Linux X11 desktop session (yserver + curvewm-x11).
+set -eu
+
+uid=$(id -u)
+: "${XDG_RUNTIME_DIR:=/run/user/$uid}"
+export XDG_RUNTIME_DIR
+mkdir -p "$XDG_RUNTIME_DIR" /tmp/.X11-unix
+chmod 0700 "$XDG_RUNTIME_DIR"
+chmod 1777 /tmp/.X11-unix 2>/dev/null || :
+
+: "${XDG_SESSION_TYPE:=x11}"
+: "${XDG_CURRENT_DESKTOP:=curvewm-x11}"
+: "${TERMINAL:=st}"
+: "${MENU:=dmenu_run}"
+: "${YSERVER_ALLOW_SOFTWARE_VULKAN:=1}"
+export XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU YSERVER_ALLOW_SOFTWARE_VULKAN
+
+command -v yserver >/dev/null 2>&1 || {
+	echo "starty: yserver not found in PATH" >&2
+	exit 1
+}
+
+disp_file=$(mktemp /tmp/starty-disp.XXXXXX)
+yserver_pid=
+cleanup() {
+	rm -f "$disp_file"
+	if [ -n "$yserver_pid" ] && kill -0 "$yserver_pid" 2>/dev/null; then
+		kill "$yserver_pid" 2>/dev/null || :
+		wait "$yserver_pid" 2>/dev/null || :
+	fi
+}
+trap cleanup EXIT INT TERM
+
+# Start yserver with -displayfd 3 writing the chosen display number into disp_file.
+# shellcheck disable=SC2086
+yserver -displayfd 3 -nolisten tcp ${YSERVER_ARGS:-} 3>"$disp_file" &
+yserver_pid=$!
+
+disp_num=
+tries=0
+while [ -z "$disp_num" ] && [ "$tries" -lt 100 ]; do
+	if ! kill -0 "$yserver_pid" 2>/dev/null; then
+		echo "starty: yserver exited before reporting a display number" >&2
+		exit 1
+	fi
+	if [ -s "$disp_file" ]; then
+		disp_num=$(head -n 1 "$disp_file" | tr -cd '0-9')
+		[ -n "$disp_num" ] && break
+	fi
+	tries=$((tries + 1))
+	sleep 0.1
+done
+
+if [ -z "$disp_num" ]; then
+	echo "starty: timed out waiting for yserver displayfd readiness" >&2
+	exit 1
+fi
+
+DISPLAY=":${disp_num}"
+export DISPLAY
+
+if [ $# -gt 0 ]; then
+	curvewm-x11 "$@"
+elif [ -x /etc/curve-welcome.sh ]; then
+	curvewm-x11 -s "$TERMINAL -e /etc/curve-welcome.sh"
+else
+	curvewm-x11 -s "$TERMINAL"
+fi

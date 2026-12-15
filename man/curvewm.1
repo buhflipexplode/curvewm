@@ -1,0 +1,124 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd October 10, 2025
+.Dt CURVEWM 1
+.Os
+.Sh NAME
+.Nm curvewm
+.Nd Wayland desktop compositor and window manager for Curve Linux
+.Sh SYNOPSIS
+.Nm
+.Op Fl s Ar command
+.Op Fl y | Fl -yserver
+.Op Fl h
+.Sh DESCRIPTION
+.Nm
+is a minimal Wayland compositor and stacking window manager built on
+.Sy wlroots
+0.18,
+.Sy pixman ,
+and
+.Sy fcft .
+It provides a desktop background, a 28-pixel top status bar displaying the
+focused window title, keybinding hints, and UTC clock, server-side window
+borders and titlebars for
+.Sq xdg_toplevel
+surfaces, and
+.Sq wlr-layer-shell-v1
+support for launchers and overlays.
+.Pp
+If hardware-accelerated rendering cannot be initialized on the active DRM/KMS
+device,
+.Nm
+automatically falls back to the
+.Sy pixman
+software renderer.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl s Ar command
+Execute
+.Ar command
+through
+.Pa /bin/sh Fl c
+after the Wayland display socket is ready and
+.Ev WAYLAND_DISPLAY
+has been exported.
+.It Fl y , Fl -yserver
+Launch
+.Sy yserver
+in rootless Wayland mode
+.Pq Fl displayfd Ar N Fl -rootless
+and export
+.Ev DISPLAY
+to child applications for seamless X11-on-Wayland integration.
+.It Fl h
+Print a brief usage summary and exit.
+.El
+.Sh KEYBINDINGS
+.Bl -tag -width "Alt+Shift+E"
+.It Ic Alt+Enter
+Spawn the terminal emulator configured by
+.Ev TERMINAL
+(defaults to
+.Ic foot ) .
+.It Ic Alt+D
+Spawn the application launcher configured by
+.Ev MENU
+(defaults to
+.Ic fuzzel ) .
+.It Ic Alt+Q
+Request that the focused window close.
+.It Ic Alt+F
+Toggle maximization on the focused window.
+.It Ic Alt+Tab
+Cycle focus to the next mapped window.
+.It Ic Alt+Shift+E
+Terminate the compositor session cleanly.
+.It Ic Alt+LeftClick
+Move the window under the pointer interactively.
+Dragging a window titlebar performs the same action without holding
+.Ic Alt .
+.It Ic Alt+RightClick
+Resize the window under the pointer interactively.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width "WLR_NO_HARDWARE_CURSORS"
+.It Ev TERMINAL
+Command executed by
+.Ic Alt+Enter .
+Defaults to
+.Dq foot .
+.It Ev MENU
+Command executed by
+.Ic Alt+D .
+Defaults to
+.Dq fuzzel .
+.It Ev CURVEWM_FONT
+Fontconfig pattern passed to
+.Sy fcft
+for rendering the status bar and window titlebars.
+Defaults to
+.Dq monospace:size=10 .
+.It Ev WLR_RENDERER
+Overrides the wlroots renderer backend (for example
+.Dq pixman
+or
+.Dq gles2 ) .
+.It Ev WLR_NO_HARDWARE_CURSORS
+When set to
+.Dq 1 ,
+disables DRM hardware cursor planes and uses software cursor rendering.
+.It Ev XDG_RUNTIME_DIR
+Directory in which the Wayland display socket is created.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Ic curvewm-x11 ,
+.Ic startcurve ,
+.Ic starty ,
+.Ic foot ,
+.Ic fuzzel ,
+.Ic yserver ,
+.Ic seatd
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

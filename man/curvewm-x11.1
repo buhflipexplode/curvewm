@@ -1,0 +1,96 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd October 10, 2025
+.Dt CURVEWM-X11 1
+.Os
+.Sh NAME
+.Nm curvewm-x11
+.Nd minimal XCB/X11 window manager for Curve Linux and yserver
+.Sh SYNOPSIS
+.Nm
+.Op Fl s Ar command
+.Op Fl h
+.Sh DESCRIPTION
+.Nm
+is the companion X11 window manager for Curve Linux, designed to run on
+.Sy yserver
+or any X11 display server.
+It provides a Curve Linux desktop background, a 28-pixel top status bar
+rendered with
+.Sy pixman
+and
+.Sy fcft ,
+active/inactive window borders, click-to-focus, interactive move and resize,
+and keybindings matching
+.Ic curvewm .
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl s Ar command
+Execute
+.Ar command
+through
+.Pa /bin/sh Fl c
+after connecting to
+.Ev DISPLAY
+and claiming window management on the root window.
+.It Fl h
+Print a brief usage summary and exit.
+.El
+.Sh KEYBINDINGS
+.Bl -tag -width "Alt+Shift+E"
+.It Ic Alt+Enter
+Spawn the terminal emulator configured by
+.Ev TERMINAL
+(defaults to
+.Ic st ) .
+.It Ic Alt+D
+Spawn the launcher menu configured by
+.Ev MENU
+(defaults to
+.Ic dmenu_run ) .
+.It Ic Alt+Q
+Close the focused window using
+.Dv WM_DELETE_WINDOW .
+.It Ic Alt+F
+Toggle maximization on the focused window.
+.It Ic Alt+Tab
+Cycle focus to the next managed window.
+.It Ic Alt+Shift+E
+Exit
+.Nm
+cleanly.
+.It Ic Alt+LeftClick
+Move the window under the pointer interactively.
+.It Ic Alt+RightClick
+Resize the window under the pointer interactively.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width "CURVEWM_FONT"
+.It Ev DISPLAY
+X11 display server address (for example
+.Dq :0 ) .
+.It Ev TERMINAL
+Command executed by
+.Ic Alt+Enter .
+Defaults to
+.Dq st .
+.It Ev MENU
+Command executed by
+.Ic Alt+D .
+Defaults to
+.Dq dmenu_run .
+.It Ev CURVEWM_FONT
+Fontconfig pattern for status bar text rendering.
+Defaults to
+.Dq monospace:size=10 .
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Ic curvewm ,
+.Ic startcurve ,
+.Ic starty ,
+.Ic yserver ,
+.Ic st ,
+.Ic dmenu
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me
