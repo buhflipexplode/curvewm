@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=CurveWM (Wayland)
+Comment=Curve Linux Wayland desktop session
+Exec=/usr/bin/startcurve
+Type=Application
+DesktopNames=curvewm

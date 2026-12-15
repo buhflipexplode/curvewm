@@ -5,10 +5,37 @@
 set -eu
 
 uid=$(id -u)
-: "${XDG_RUNTIME_DIR:=/run/user/$uid}"
+ensure_runtime_dir() {
+	d=$1
+	if [ -d "$d" ] && [ ! -L "$d" ]; then
+		owner=$(stat -c %u "$d" 2>/dev/null || echo "")
+		if [ "$owner" = "$uid" ] && [ -w "$d" ]; then
+			chmod 0700 "$d" 2>/dev/null || :
+			return 0
+		fi
+		return 1
+	fi
+	if mkdir -p "$d" 2>/dev/null && [ -d "$d" ] && [ ! -L "$d" ]; then
+		owner=$(stat -c %u "$d" 2>/dev/null || echo "")
+		if [ "$owner" = "$uid" ]; then
+			chmod 0700 "$d" 2>/dev/null || :
+			return 0
+		fi
+	fi
+	return 1
+}
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+	XDG_RUNTIME_DIR="/run/user/$uid"
+fi
+if ! ensure_runtime_dir "$XDG_RUNTIME_DIR"; then
+	XDG_RUNTIME_DIR="/tmp/xdg-runtime-$uid"
+	if ! ensure_runtime_dir "$XDG_RUNTIME_DIR"; then
+		echo "startcurve: unable to prepare XDG_RUNTIME_DIR ($XDG_RUNTIME_DIR)" >&2
+		exit 1
+	fi
+fi
 export XDG_RUNTIME_DIR
-mkdir -p "$XDG_RUNTIME_DIR"
-chmod 0700 "$XDG_RUNTIME_DIR"
 
 : "${LIBSEAT_BACKEND:=seatd}"
 : "${XDG_SESSION_TYPE:=wayland}"
@@ -16,7 +43,9 @@ chmod 0700 "$XDG_RUNTIME_DIR"
 : "${TERMINAL:=foot}"
 : "${MENU:=fuzzel}"
 : "${WLR_NO_HARDWARE_CURSORS:=1}"
-export LIBSEAT_BACKEND XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU WLR_NO_HARDWARE_CURSORS
+: "${WLR_RENDERER_ALLOW_SOFTWARE:=1}"
+export LIBSEAT_BACKEND XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU \
+	WLR_NO_HARDWARE_CURSORS WLR_RENDERER_ALLOW_SOFTWARE
 
 if [ $# -gt 0 ]; then
 	exec curvewm "$@"

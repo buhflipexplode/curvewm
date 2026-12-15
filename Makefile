@@ -15,7 +15,7 @@ CFLAGS ?= -O2
 WARNFLAGS = -Wall -Wextra -Wno-unused-parameter
 BASE_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -I. $(WARNFLAGS) $(CFLAGS)
 
-TARGETS ?= curvewm curvewm-x11
+TARGETS ?= curvewm curvewm-x11 yserver-wrap
 GEN_HEADERS = xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h
 
 all: $(TARGETS)
@@ -35,13 +35,21 @@ curvewm-x11: src/curvewm-x11.c
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags $(X11_PKGS)) \
 		-o $@ src/curvewm-x11.c $(LDFLAGS) $$($(PKG_CONFIG) --libs $(X11_PKGS))
 
+yserver-wrap: src/yserver-wrap.c
+	$(CC) $(BASE_CFLAGS) -o $@ src/yserver-wrap.c $(LDFLAGS)
+
 install: $(TARGETS)
-	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)/man1 $(DESTDIR)$(PREFIX)/share/licenses/curvewm
+	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)/man1 $(DESTDIR)$(PREFIX)/share/licenses/curvewm \
+		$(DESTDIR)$(PREFIX)/lib/curvewm \
+		$(DESTDIR)$(PREFIX)/share/wayland-sessions $(DESTDIR)$(PREFIX)/share/xsessions
 	install -m 755 curvewm $(DESTDIR)$(BINDIR)/curvewm
+	install -m 4755 yserver-wrap $(DESTDIR)$(PREFIX)/lib/curvewm/yserver-wrap
 	install -m 755 bin/startcurve $(DESTDIR)$(BINDIR)/startcurve
 	install -m 755 bin/starty $(DESTDIR)$(BINDIR)/starty
 	install -m 644 man/curvewm.1 $(DESTDIR)$(MANDIR)/man1/curvewm.1
 	install -m 644 man/curvewm-x11.1 $(DESTDIR)$(MANDIR)/man1/curvewm-x11.1
+	install -m 644 sessions/curvewm.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions/curvewm.desktop
+	install -m 644 sessions/curvewm-x11.desktop $(DESTDIR)$(PREFIX)/share/xsessions/curvewm-x11.desktop
 	install -m 644 COPYING $(DESTDIR)$(PREFIX)/share/licenses/curvewm/COPYING
 	if [ -f curvewm-x11 ]; then install -m 755 curvewm-x11 $(DESTDIR)$(BINDIR)/curvewm-x11; fi
 
@@ -52,6 +60,6 @@ check: $(TARGETS)
 	if command -v mandoc >/dev/null 2>&1; then mandoc -Tlint man/curvewm.1 && mandoc -Tlint man/curvewm-x11.1; fi
 
 clean:
-	rm -f curvewm curvewm-x11 $(GEN_HEADERS)
+	rm -f curvewm curvewm-x11 yserver-wrap $(GEN_HEADERS)
 
 .PHONY: all install check clean

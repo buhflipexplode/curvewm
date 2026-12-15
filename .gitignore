@@ -1,4 +1,5 @@
 curvewm
 curvewm-x11
+yserver-wrap
 *-protocol.h
 *.o

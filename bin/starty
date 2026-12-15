@@ -5,11 +5,42 @@
 set -eu
 
 uid=$(id -u)
-: "${XDG_RUNTIME_DIR:=/run/user/$uid}"
+ensure_runtime_dir() {
+	d=$1
+	if [ -d "$d" ] && [ ! -L "$d" ]; then
+		owner=$(stat -c %u "$d" 2>/dev/null || echo "")
+		if [ "$owner" = "$uid" ] && [ -w "$d" ]; then
+			chmod 0700 "$d" 2>/dev/null || :
+			return 0
+		fi
+		return 1
+	fi
+	if mkdir -p "$d" 2>/dev/null && [ -d "$d" ] && [ ! -L "$d" ]; then
+		owner=$(stat -c %u "$d" 2>/dev/null || echo "")
+		if [ "$owner" = "$uid" ]; then
+			chmod 0700 "$d" 2>/dev/null || :
+			return 0
+		fi
+	fi
+	return 1
+}
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+	XDG_RUNTIME_DIR="/run/user/$uid"
+fi
+if ! ensure_runtime_dir "$XDG_RUNTIME_DIR"; then
+	XDG_RUNTIME_DIR="/tmp/xdg-runtime-$uid"
+	if ! ensure_runtime_dir "$XDG_RUNTIME_DIR"; then
+		echo "starty: unable to prepare XDG_RUNTIME_DIR ($XDG_RUNTIME_DIR)" >&2
+		exit 1
+	fi
+fi
 export XDG_RUNTIME_DIR
-mkdir -p "$XDG_RUNTIME_DIR" /tmp/.X11-unix
-chmod 0700 "$XDG_RUNTIME_DIR"
-chmod 1777 /tmp/.X11-unix 2>/dev/null || :
+
+if [ ! -d /tmp/.X11-unix ]; then
+	mkdir -p /tmp/.X11-unix 2>/dev/null || :
+	chmod 1777 /tmp/.X11-unix 2>/dev/null || :
+fi
 
 : "${XDG_SESSION_TYPE:=x11}"
 : "${XDG_CURRENT_DESKTOP:=curvewm-x11}"
@@ -24,25 +55,77 @@ command -v yserver >/dev/null 2>&1 || {
 }
 
 disp_file=$(mktemp /tmp/starty-disp.XXXXXX)
+ctrl_fifo=
+holder_pid=
 yserver_pid=
 cleanup() {
 	rm -f "$disp_file"
-	if [ -n "$yserver_pid" ] && kill -0 "$yserver_pid" 2>/dev/null; then
+	if [ -n "$holder_pid" ]; then
+		kill "$holder_pid" 2>/dev/null || :
+		wait "$holder_pid" 2>/dev/null || :
+	fi
+	if [ -n "$ctrl_fifo" ]; then
+		rm -f "$ctrl_fifo"
+	fi
+	if [ -n "$yserver_pid" ] && [ -d "/proc/$yserver_pid" ]; then
 		kill "$yserver_pid" 2>/dev/null || :
 		wait "$yserver_pid" 2>/dev/null || :
 	fi
 }
 trap cleanup EXIT INT TERM
 
-# Start yserver with -displayfd 3 writing the chosen display number into disp_file.
-# shellcheck disable=SC2086
-yserver -displayfd 3 -nolisten tcp ${YSERVER_ARGS:-} 3>"$disp_file" &
-yserver_pid=$!
+# Detect active Linux virtual terminal when running directly on a VT.
+vt_arg=
+case " ${YSERVER_ARGS:-} " in
+*" --headless "*|*" --rootless "*|*" vt"[0-9]*)
+	;;
+*)
+	tty_dev=$(tty 2>/dev/null || true)
+	case "$tty_dev" in
+	/dev/tty[0-9]*)
+		vt_num=${tty_dev#/dev/tty}
+		case "$vt_num" in
+		''|*[!0-9]*) ;;
+		*) vt_arg="vt${vt_num}" ;;
+		esac
+		;;
+	esac
+	;;
+esac
+
+# Use the audited setuid-root wrapper when invoked by an unprivileged seat/video
+# user (standalone yserver needs CAP_SYS_TTY_CONFIG / DRM master for VT takeover).
+use_wrap=0
+if [ "$uid" != 0 ] && [ -u /usr/lib/curvewm/yserver-wrap ]; then
+	case " ${YSERVER_ARGS:-} " in
+	*" --rootless "*) ;;
+	*) use_wrap=1 ;;
+	esac
+fi
+
+if [ "$use_wrap" = 1 ]; then
+	ctrl_fifo=$(mktemp -u /tmp/starty-ctrl.XXXXXX)
+	mkfifo -m 0600 "$ctrl_fifo"
+	(
+		exec 4>"$ctrl_fifo"
+		exec sleep 2147483647
+	) &
+	holder_pid=$!
+	# shellcheck disable=SC2086
+	/usr/lib/curvewm/yserver-wrap -ctrlfd 4 -displayfd 3 -nolisten tcp $vt_arg ${YSERVER_ARGS:-} \
+		3>"$disp_file" 4<"$ctrl_fifo" &
+	yserver_pid=$!
+else
+	# Start yserver with -displayfd 3 writing the chosen display number into disp_file.
+	# shellcheck disable=SC2086
+	yserver -displayfd 3 -nolisten tcp $vt_arg ${YSERVER_ARGS:-} 3>"$disp_file" &
+	yserver_pid=$!
+fi
 
 disp_num=
 tries=0
 while [ -z "$disp_num" ] && [ "$tries" -lt 100 ]; do
-	if ! kill -0 "$yserver_pid" 2>/dev/null; then
+	if [ ! -d "/proc/$yserver_pid" ]; then
 		echo "starty: yserver exited before reporting a display number" >&2
 		exit 1
 	fi
