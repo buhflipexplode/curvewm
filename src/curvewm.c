@@ -44,12 +44,15 @@
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_output_management_v1.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
+#include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
@@ -154,8 +157,11 @@ struct curve_server {
 	struct wl_event_source *yserver_timer;
 	const char *pending_startup_cmd;
 
-	/* Outputs */
+	/* Outputs & output management (wlr-randr, grim/slurp) */
 	struct wlr_output_layout *output_layout;
+	struct wlr_output_manager_v1 *output_mgr;
+	struct wl_listener output_mgr_apply;
+	struct wl_listener output_mgr_test;
 	struct wl_list outputs;
 	struct wl_listener new_output;
 };
@@ -234,6 +240,7 @@ static void update_status_bar(struct curve_server *server);
 static void focus_view(struct curve_view *view);
 static void view_update_decoration(struct curve_view *view);
 static void arrange_layer_surfaces(struct curve_server *server, struct wlr_output *output);
+static void update_output_manager_config(struct curve_server *server);
 
 /* ---------- Custom Pixman-backed wlr_buffer ---------- */
 
@@ -1562,16 +1569,85 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 	const struct wlr_output_event_request_state *event = data;
 	wlr_output_commit_state(output->wlr_output, event->state);
 	update_desktop_layout(output->server);
+	update_output_manager_config(output->server);
+}
+
+static void update_output_manager_config(struct curve_server *server) {
+	if (!server->output_mgr) {
+		return;
+	}
+	struct wlr_output_configuration_v1 *cfg = wlr_output_configuration_v1_create();
+	if (!cfg) {
+		return;
+	}
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		struct wlr_output_configuration_head_v1 *head =
+			wlr_output_configuration_head_v1_create(cfg, out->wlr_output);
+		if (!head) {
+			continue;
+		}
+		struct wlr_box box = {0};
+		wlr_output_layout_get_box(server->output_layout, out->wlr_output, &box);
+		head->state.enabled = out->wlr_output->enabled;
+		head->state.x = box.x;
+		head->state.y = box.y;
+	}
+	wlr_output_manager_v1_set_configuration(server->output_mgr, cfg);
+}
+
+static void apply_output_config(struct curve_server *server,
+		struct wlr_output_configuration_v1 *cfg, bool test_only) {
+	bool ok = true;
+	struct wlr_output_configuration_head_v1 *head;
+	wl_list_for_each(head, &cfg->heads, link) {
+		struct wlr_output *out = head->state.output;
+		struct wlr_output_state state;
+		wlr_output_state_init(&state);
+		wlr_output_head_v1_state_apply(&head->state, &state);
+		if (test_only) {
+			ok &= wlr_output_test_state(out, &state);
+		} else {
+			ok &= wlr_output_commit_state(out, &state);
+			if (ok && head->state.enabled) {
+				wlr_output_layout_add(server->output_layout, out,
+					head->state.x, head->state.y);
+			}
+		}
+		wlr_output_state_finish(&state);
+	}
+	if (ok) {
+		wlr_output_configuration_v1_send_succeeded(cfg);
+	} else {
+		wlr_output_configuration_v1_send_failed(cfg);
+	}
+	wlr_output_configuration_v1_destroy(cfg);
+	if (!test_only) {
+		update_desktop_layout(server);
+		update_output_manager_config(server);
+	}
+}
+
+static void handle_output_mgr_apply(struct wl_listener *listener, void *data) {
+	struct curve_server *server = wl_container_of(listener, server, output_mgr_apply);
+	apply_output_config(server, data, false);
+}
+
+static void handle_output_mgr_test(struct wl_listener *listener, void *data) {
+	struct curve_server *server = wl_container_of(listener, server, output_mgr_test);
+	apply_output_config(server, data, true);
 }
 
 static void output_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_output *output = wl_container_of(listener, output, destroy);
+	struct curve_server *server = output->server;
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->request_state.link);
 	wl_list_remove(&output->destroy.link);
 	wl_list_remove(&output->link);
 	free(output);
+	update_output_manager_config(server);
 }
 
 static void server_new_output(struct wl_listener *listener, void *data) {
@@ -1625,6 +1701,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	wlr_scene_output_layout_add_output(server->scene_layout, l_output, scene_output);
 
 	update_desktop_layout(server);
+	update_output_manager_config(server);
 
 	if (first_output) {
 		int w, h;
@@ -1832,8 +1909,15 @@ int main(int argc, char *argv[]) {
 	wlr_compositor_create(server.wl_display, 5, server.renderer);
 	wlr_subcompositor_create(server.wl_display);
 	wlr_data_device_manager_create(server.wl_display);
+	wlr_screencopy_manager_v1_create(server.wl_display);
 
 	server.output_layout = wlr_output_layout_create(server.wl_display);
+	wlr_xdg_output_manager_v1_create(server.wl_display, server.output_layout);
+	server.output_mgr = wlr_output_manager_v1_create(server.wl_display);
+	server.output_mgr_apply.notify = handle_output_mgr_apply;
+	wl_signal_add(&server.output_mgr->events.apply, &server.output_mgr_apply);
+	server.output_mgr_test.notify = handle_output_mgr_test;
+	wl_signal_add(&server.output_mgr->events.test, &server.output_mgr_test);
 	wl_list_init(&server.outputs);
 	server.new_output.notify = server_new_output;
 	wl_signal_add(&server.backend->events.new_output, &server.new_output);
