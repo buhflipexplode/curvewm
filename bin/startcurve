@@ -47,11 +47,18 @@ export XDG_RUNTIME_DIR
 export LIBSEAT_BACKEND XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU \
 	WLR_NO_HARDWARE_CURSORS WLR_RENDERER_ALLOW_SOFTWARE
 
+run_session() {
+	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+		exec dbus-run-session -- "$@"
+	fi
+	exec "$@"
+}
+
 if [ $# -gt 0 ]; then
-	exec curvewm "$@"
+	run_session curvewm "$@"
 fi
 
 if [ -x /etc/curve-welcome.sh ]; then
-	exec curvewm -s "foot /etc/curve-welcome.sh"
+	run_session curvewm -s "foot /etc/curve-welcome.sh"
 fi
-exec curvewm -s "$TERMINAL"
+run_session curvewm -s "$TERMINAL"

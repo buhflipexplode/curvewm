@@ -145,10 +145,18 @@ fi
 DISPLAY=":${disp_num}"
 export DISPLAY
 
+run_x11_wm() {
+	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+		dbus-run-session -- "$@"
+	else
+		"$@"
+	fi
+}
+
 if [ $# -gt 0 ]; then
-	curvewm-x11 "$@"
+	run_x11_wm curvewm-x11 "$@"
 elif [ -x /etc/curve-welcome.sh ]; then
-	curvewm-x11 -s "$TERMINAL -e /etc/curve-welcome.sh"
+	run_x11_wm curvewm-x11 -s "$TERMINAL -e /etc/curve-welcome.sh"
 else
-	curvewm-x11 -s "$TERMINAL"
+	run_x11_wm curvewm-x11 -s "$TERMINAL"
 fi
