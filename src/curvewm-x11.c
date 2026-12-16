@@ -32,10 +32,10 @@
 #define MIN_WIN_WIDTH   160
 #define MIN_WIN_HEIGHT  100
 
-/* Curve Linux dark slate-indigo palette (0x00RRGGBB / 0xAARRGGBB) */
-#define PIX_DESKTOP_BG      0x00161a26u
-#define PIX_BORDER_ACTIVE   0x005b82f6u
-#define PIX_BORDER_INACTIVE 0x00333b52u
+/* Curve Linux warm charcoal + #EA8383 rose brand palette (0x00RRGGBB / 0xAARRGGBB) */
+#define PIX_DESKTOP_BG      0x00181416u
+#define PIX_BORDER_ACTIVE   0x00ea8383u
+#define PIX_BORDER_INACTIVE 0x00382c2eu
 
 enum drag_mode {
 	DRAG_NONE = 0,
@@ -257,8 +257,8 @@ static void draw_bar(struct x11_wm *wm) {
 	uint32_t *pixels = calloc((size_t)h, stride);
 	if (!pixels) return;
 
-	fill_rect_argb(pixels, w, h, 0, 0, w, h - 1, 0xff111520);
-	fill_rect_argb(pixels, w, h, 0, h - 1, w, 1, 0xff4b6ef5);
+	fill_rect_argb(pixels, w, h, 0, 0, w, h - 1, 0xff161214);
+	fill_rect_argb(pixels, w, h, 0, h - 1, w, 1, 0xffea8383);
 
 	pixman_image_t *dst = pixman_image_create_bits(
 		PIXMAN_a8r8g8b8, w, h, pixels, (int)stride);
@@ -274,9 +274,9 @@ static void draw_bar(struct x11_wm *wm) {
 		int brand_w = measure_text(f_bold, brand);
 		int badge_x = 8;
 		int badge_w = (brand_w > 0 ? brand_w : 128) + 18;
-		fill_rect_argb(pixels, w, h, badge_x, 4, badge_w, h - 9, 0xff243256);
-		fill_rect_argb(pixels, w, h, badge_x, 4, 3, h - 9, 0xff5b82f6);
-		draw_text(dst, f_bold, brand, badge_x + 10, baseline, badge_x + badge_w - 4, 0xffeef2ff);
+		fill_rect_argb(pixels, w, h, badge_x, 4, badge_w, h - 9, 0xff2e2022);
+		fill_rect_argb(pixels, w, h, badge_x, 4, 3, h - 9, 0xffea8383);
+		draw_text(dst, f_bold, brand, badge_x + 10, baseline, badge_x + badge_w - 4, 0xfffdf2f2);
 
 		char clock_str[16];
 		format_utc_clock(clock_str, sizeof(clock_str));
@@ -293,7 +293,7 @@ static void draw_bar(struct x11_wm *wm) {
 			right_x = w - right_w - 12;
 		}
 		if (right_x > badge_x + badge_w + 8) {
-			draw_text(dst, f_main, right_str, right_x, baseline, w - 8, 0xffb8c4e0);
+			draw_text(dst, f_main, right_str, right_x, baseline, w - 8, 0xffd4bfc1);
 		}
 
 		const char *title = (wm->focused && wm->focused->title[0])
@@ -305,7 +305,7 @@ static void draw_bar(struct x11_wm *wm) {
 			int avail = right_bound - left_bound;
 			int tx = left_bound + (title_w < avail ? (avail - title_w) / 2 : 0);
 			draw_text(dst, f_main, title, tx, baseline, right_bound,
-				wm->focused ? 0xffe2e8f0 : 0xff7e8aa6);
+				wm->focused ? 0xfff5eaea : 0xff9a8588);
 		}
 
 		pixman_image_unref(dst);
@@ -549,31 +549,86 @@ static void unmanage_window(struct x11_wm *wm, xcb_window_t win) {
 
 /* ---------- Key Grabs & Event Handling ---------- */
 
-static void grab_key_variants(struct x11_wm *wm, xcb_keysym_t sym, uint16_t mod) {
-	xcb_keycode_t *codes = xcb_key_symbols_get_keycode(wm->keysyms, sym);
-	if (!codes) return;
-	uint16_t locks[4] = { 0, XCB_MOD_MASK_LOCK, XCB_MOD_MASK_2, XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2 };
-	for (int i = 0; codes[i] != XCB_NO_SYMBOL; i++) {
-		for (int l = 0; l < 4; l++) {
-			xcb_grab_key(wm->conn, 1, wm->root, mod | locks[l], codes[i],
-				XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+#define LOCK_IGNORE_MASK (XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2 | XCB_MOD_MASK_3 | XCB_MOD_MASK_5)
+
+static void grab_keycode_locks(struct x11_wm *wm, xcb_keycode_t code, uint16_t mod) {
+	static const uint16_t locks[16] = {
+		0,
+		XCB_MOD_MASK_LOCK,
+		XCB_MOD_MASK_2,
+		XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2,
+		XCB_MOD_MASK_3,
+		XCB_MOD_MASK_LOCK | XCB_MOD_MASK_3,
+		XCB_MOD_MASK_2 | XCB_MOD_MASK_3,
+		XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2 | XCB_MOD_MASK_3,
+		XCB_MOD_MASK_5,
+		XCB_MOD_MASK_LOCK | XCB_MOD_MASK_5,
+		XCB_MOD_MASK_2 | XCB_MOD_MASK_5,
+		XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2 | XCB_MOD_MASK_5,
+		XCB_MOD_MASK_3 | XCB_MOD_MASK_5,
+		XCB_MOD_MASK_LOCK | XCB_MOD_MASK_3 | XCB_MOD_MASK_5,
+		XCB_MOD_MASK_2 | XCB_MOD_MASK_3 | XCB_MOD_MASK_5,
+		XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2 | XCB_MOD_MASK_3 | XCB_MOD_MASK_5,
+	};
+	if (code < 8) return;
+	for (int l = 0; l < 16; l++) {
+		xcb_grab_key(wm->conn, 0, wm->root, mod | locks[l], code,
+			XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+	}
+}
+
+static void grab_key_variants(struct x11_wm *wm, xcb_keysym_t sym,
+		xcb_keycode_t fallback_evdev_code, uint16_t mod) {
+	bool grabbed = false;
+	if (wm->keysyms) {
+		xcb_keycode_t *codes = xcb_key_symbols_get_keycode(wm->keysyms, sym);
+		if (codes) {
+			for (int i = 0; codes[i] != XCB_NO_SYMBOL; i++) {
+				grab_keycode_locks(wm, codes[i], mod);
+				grabbed = true;
+			}
+			free(codes);
 		}
 	}
-	free(codes);
+	if (!grabbed && fallback_evdev_code >= 8) {
+		grab_keycode_locks(wm, fallback_evdev_code, mod);
+	}
 }
 
 static void setup_key_grabs(struct x11_wm *wm) {
-	grab_key_variants(wm, XKB_KEY_Return, XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_d,      XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_q,      XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_f,      XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_Tab,    XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_e,      XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
+	xcb_ungrab_key(wm->conn, XCB_GRAB_ANY, wm->root, XCB_MOD_MASK_ANY);
+	grab_key_variants(wm, XKB_KEY_Return,       36,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_KP_Enter,     104, XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_d,            40,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_q,            24,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_f,            41,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_Tab,          23,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_ISO_Left_Tab, 23,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
+	grab_key_variants(wm, XKB_KEY_e,            26,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
+	xcb_flush(wm->conn);
+}
+
+static xcb_keysym_t fallback_evdev_keysym(xcb_keycode_t code) {
+	switch (code) {
+	case 36:  return XKB_KEY_Return;
+	case 104: return XKB_KEY_KP_Enter;
+	case 40:  return XKB_KEY_d;
+	case 24:  return XKB_KEY_q;
+	case 41:  return XKB_KEY_f;
+	case 23:  return XKB_KEY_Tab;
+	case 26:  return XKB_KEY_e;
+	default:  return XCB_NO_SYMBOL;
+	}
 }
 
 static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
-	uint16_t mods = ev->state & ~(XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2);
-	xcb_keysym_t sym = xcb_key_symbols_get_keysym(wm->keysyms, ev->detail, 0);
+	uint16_t mods = (ev->state & 0x00ffu) & ~LOCK_IGNORE_MASK;
+	xcb_keysym_t sym = wm->keysyms
+		? xcb_key_symbols_get_keysym(wm->keysyms, ev->detail, 0)
+		: XCB_NO_SYMBOL;
+	if (sym == XCB_NO_SYMBOL) {
+		sym = fallback_evdev_keysym(ev->detail);
+	}
 
 	if (!(mods & XCB_MOD_MASK_1)) {
 		return;
@@ -583,7 +638,8 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 		return;
 	}
 	switch (sym) {
-	case XKB_KEY_Return: {
+	case XKB_KEY_Return:
+	case XKB_KEY_KP_Enter: {
 		const char *term = getenv("TERMINAL");
 		spawn_command((term && *term) ? term : "st");
 		break;
@@ -603,6 +659,7 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 		toggle_maximize(wm, wm->focused);
 		break;
 	case XKB_KEY_Tab:
+	case XKB_KEY_ISO_Left_Tab:
 		if (wm->clients && wm->clients->next) {
 			struct x11_client *next = (wm->focused && wm->focused->next)
 				? wm->focused->next : wm->clients;
@@ -763,12 +820,13 @@ int main(int argc, char *argv[]) {
 	wm.screen_h = wm.screen->height_in_pixels;
 	wm.depth = wm.screen->root_depth;
 
-	/* Claim window manager SubstructureRedirect on root window */
+	/* Claim window manager SubstructureRedirect and KeyPress on root window */
 	uint32_t root_vals[2] = {
 		PIX_DESKTOP_BG,
 		XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT |
 		XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY |
 		XCB_EVENT_MASK_STRUCTURE_NOTIFY |
+		XCB_EVENT_MASK_KEY_PRESS |
 		XCB_EVENT_MASK_BUTTON_PRESS
 	};
 	xcb_void_cookie_t ck = xcb_change_window_attributes_checked(
@@ -799,7 +857,7 @@ int main(int argc, char *argv[]) {
 	/* Create 28px top status bar window */
 	wm.bar_win = xcb_generate_id(wm.conn);
 	uint32_t bar_vals[3] = {
-		0x00111520u,
+		0x00161214u,
 		1,
 		XCB_EVENT_MASK_EXPOSURE
 	};
@@ -813,9 +871,7 @@ int main(int argc, char *argv[]) {
 	xcb_map_window(wm.conn, wm.bar_win);
 
 	wm.keysyms = xcb_key_symbols_alloc(wm.conn);
-	if (wm.keysyms) {
-		setup_key_grabs(&wm);
-	}
+	setup_key_grabs(&wm);
 
 	draw_bar(&wm);
 	xcb_flush(wm.conn);
@@ -847,6 +903,17 @@ int main(int argc, char *argv[]) {
 			case XCB_KEY_PRESS:
 				handle_key_press(&wm, (xcb_key_press_event_t *)ev);
 				break;
+			case XCB_MAPPING_NOTIFY: {
+				xcb_mapping_notify_event_t *me = (xcb_mapping_notify_event_t *)ev;
+				if (wm.keysyms) {
+					xcb_refresh_keyboard_mapping(wm.keysyms, me);
+				}
+				if (me->request == XCB_MAPPING_KEYBOARD ||
+						me->request == XCB_MAPPING_MODIFIER) {
+					setup_key_grabs(&wm);
+				}
+				break;
+			}
 			case XCB_BUTTON_PRESS:
 				handle_button_press(&wm, (xcb_button_press_event_t *)ev);
 				break;

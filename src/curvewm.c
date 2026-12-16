@@ -64,10 +64,10 @@
 #define MIN_WIN_HEIGHT      120
 #define CLOCK_TIMER_MS      5000
 
-/* Curve Linux dark slate-indigo desktop palette */
-static const float COLOR_DESKTOP_BG[4]      = { 0.086f, 0.102f, 0.149f, 1.0f }; /* #161a26 */
-static const float COLOR_BORDER_ACTIVE[4]   = { 0.357f, 0.510f, 0.965f, 1.0f }; /* #5b82f6 */
-static const float COLOR_BORDER_INACTIVE[4] = { 0.200f, 0.231f, 0.322f, 1.0f }; /* #333b52 */
+/* Curve Linux warm charcoal + #EA8383 rose brand palette */
+static const float COLOR_DESKTOP_BG[4]      = { 24.0f / 255.0f,  20.0f / 255.0f,  22.0f / 255.0f,  1.0f }; /* #181416 */
+static const float COLOR_BORDER_ACTIVE[4]   = { 234.0f / 255.0f, 131.0f / 255.0f, 131.0f / 255.0f, 1.0f }; /* #ea8383 */
+static const float COLOR_BORDER_INACTIVE[4] = { 56.0f / 255.0f,  44.0f / 255.0f,  46.0f / 255.0f,  1.0f }; /* #382c2e */
 
 enum curve_cursor_mode {
 	CURVE_CURSOR_PASSTHROUGH,
@@ -175,13 +175,16 @@ struct curve_output {
 	struct wl_listener destroy;
 };
 
+struct curve_decoration;
+
 struct curve_view {
 	struct wl_list link;
 	struct curve_server *server;
 	struct wlr_xdg_toplevel *xdg_toplevel;
+	struct curve_decoration *deco;
 
 	struct wlr_scene_tree *frame_tree;
-	struct wlr_scene_rect *border_rect;
+	struct wlr_scene_rect *border[4];
 	struct wlr_scene_buffer *titlebar_node;
 	struct wlr_scene_tree *xdg_tree;
 
@@ -190,6 +193,7 @@ struct curve_view {
 	bool maximized;
 	int x, y;
 	int width, height;
+	int geo_x, geo_y;
 	struct wlr_box saved_box;
 
 	struct wl_listener map;
@@ -211,6 +215,7 @@ struct curve_popup {
 
 struct curve_decoration {
 	struct wlr_xdg_toplevel_decoration_v1 *deco;
+	struct curve_view *view;
 	struct wl_listener request_mode;
 	struct wl_listener destroy;
 };
@@ -494,9 +499,9 @@ static void update_status_bar(struct curve_server *server) {
 		return;
 	}
 
-	/* Deep navy bar background + crisp indigo bottom accent line */
-	fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, 0, 0, out_w, BAR_HEIGHT - 1, 0xff111520);
-	fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, 0, BAR_HEIGHT - 1, out_w, 1, 0xff4b6ef5);
+	/* Warm deep charcoal bar background + #EA8383 bottom accent line */
+	fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, 0, 0, out_w, BAR_HEIGHT - 1, 0xff161214);
+	fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, 0, BAR_HEIGHT - 1, out_w, 1, 0xffea8383);
 
 	pixman_image_t *dst = pixman_image_create_bits(
 		PIXMAN_a8r8g8b8, out_w, BAR_HEIGHT, buf->pixels, (int)buf->stride);
@@ -514,9 +519,9 @@ static void update_status_bar(struct curve_server *server) {
 		int brand_w = measure_text(f_bold, brand);
 		int badge_x = 8;
 		int badge_w = (brand_w > 0 ? brand_w : 88) + 18;
-		fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, badge_x, 4, badge_w, BAR_HEIGHT - 9, 0xff243256);
-		fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, badge_x, 4, 3, BAR_HEIGHT - 9, 0xff5b82f6);
-		draw_text(dst, f_bold, brand, badge_x + 10, baseline, badge_x + badge_w - 4, 0xffeef2ff);
+		fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, badge_x, 4, badge_w, BAR_HEIGHT - 9, 0xff2e2022);
+		fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, badge_x, 4, 3, BAR_HEIGHT - 9, 0xffea8383);
+		draw_text(dst, f_bold, brand, badge_x + 10, baseline, badge_x + badge_w - 4, 0xfffdf2f2);
 
 		/* Right: keybinding hints + UTC clock */
 		char clock_str[16];
@@ -535,7 +540,7 @@ static void update_status_bar(struct curve_server *server) {
 			right_x = out_w - right_w - 12;
 		}
 		if (right_x > badge_x + badge_w + 8) {
-			draw_text(dst, f_main, right_str, right_x, baseline, out_w - 8, 0xffb8c4e0);
+			draw_text(dst, f_main, right_str, right_x, baseline, out_w - 8, 0xffd4bfc1);
 		}
 
 		/* Center: active window title */
@@ -548,7 +553,7 @@ static void update_status_bar(struct curve_server *server) {
 			int avail = right_bound - left_bound;
 			int tx = left_bound + (title_w < avail ? (avail - title_w) / 2 : 0);
 			draw_text(dst, f_main, title, tx, baseline, right_bound,
-				fv ? 0xffe2e8f0 : 0xff7e8aa6);
+				fv ? 0xfff5eaea : 0xff9a8588);
 		}
 
 		pixman_image_unref(dst);
@@ -587,24 +592,48 @@ static void view_update_decoration(struct curve_view *view) {
 	int h = geo.height > 0 ? geo.height : (view->height > 0 ? view->height : 400);
 	view->width = w;
 	view->height = h;
+	view->geo_x = geo.x;
+	view->geo_y = geo.y;
 
 	int total_w = w + 2 * BORDER_WIDTH;
 	int total_h = h + TITLEBAR_HEIGHT + 2 * BORDER_WIDTH;
+	const float *bcol = view->focused ? COLOR_BORDER_ACTIVE : COLOR_BORDER_INACTIVE;
 
-	wlr_scene_rect_set_size(view->border_rect, total_w, total_h);
-	wlr_scene_rect_set_color(view->border_rect,
-		view->focused ? COLOR_BORDER_ACTIVE : COLOR_BORDER_INACTIVE);
+	/* 4 perimeter border rects strictly framing geo.width x geo.height */
+	wlr_scene_node_set_position(&view->border[0]->node, 0, 0);
+	wlr_scene_rect_set_size(view->border[0], total_w, BORDER_WIDTH);
+	wlr_scene_rect_set_color(view->border[0], bcol);
 
+	wlr_scene_node_set_position(&view->border[1]->node, 0, total_h - BORDER_WIDTH);
+	wlr_scene_rect_set_size(view->border[1], total_w, BORDER_WIDTH);
+	wlr_scene_rect_set_color(view->border[1], bcol);
+
+	wlr_scene_node_set_position(&view->border[2]->node, 0, BORDER_WIDTH);
+	wlr_scene_rect_set_size(view->border[2], BORDER_WIDTH, total_h - 2 * BORDER_WIDTH);
+	wlr_scene_rect_set_color(view->border[2], bcol);
+
+	wlr_scene_node_set_position(&view->border[3]->node, total_w - BORDER_WIDTH, BORDER_WIDTH);
+	wlr_scene_rect_set_size(view->border[3], BORDER_WIDTH, total_h - 2 * BORDER_WIDTH);
+	wlr_scene_rect_set_color(view->border[3], bcol);
+
+	/*
+	 * wlr_scene_xdg_surface_create() already positions its internal
+	 * surface_tree at (-geo.x, -geo.y) on every commit so that the
+	 * visible XDG window geometry starts at (0, 0) within xdg_tree.
+	 * Placing xdg_tree at (BORDER_WIDTH, BORDER_WIDTH + TITLEBAR_HEIGHT)
+	 * aligns the visible window frame pixel-perfectly inside the SSD
+	 * borders and below the titlebar even for CSD clients with drop shadows.
+	 */
 	wlr_scene_node_set_position(&view->xdg_tree->node,
-		BORDER_WIDTH - geo.x, BORDER_WIDTH + TITLEBAR_HEIGHT - geo.y);
+		BORDER_WIDTH, BORDER_WIDTH + TITLEBAR_HEIGHT);
 
 	/* Render titlebar via pixman + fcft */
 	struct curve_pixel_buffer *tb = pixel_buffer_create(w, TITLEBAR_HEIGHT);
 	if (tb) {
-		uint32_t bg = view->focused ? 0xff222b45 : 0xff1a2030;
-		uint32_t sep = view->focused ? 0xff3b518a : 0xff293145;
-		uint32_t dot = view->focused ? 0xff5b82f6 : 0xff4c5775;
-		uint32_t fg = view->focused ? 0xffeef2ff : 0xff94a3b8;
+		uint32_t bg = view->focused ? 0xff2b1f21 : 0xff1e181a;
+		uint32_t sep = view->focused ? 0xff5e3a3c : 0xff382c2e;
+		uint32_t dot = view->focused ? 0xffea8383 : 0xff6b5659;
+		uint32_t fg = view->focused ? 0xfffdf2f2 : 0xffa89496;
 
 		fill_rect_argb(tb->pixels, w, TITLEBAR_HEIGHT, 0, 0, w, TITLEBAR_HEIGHT - 1, bg);
 		fill_rect_argb(tb->pixels, w, TITLEBAR_HEIGHT, 0, TITLEBAR_HEIGHT - 1, w, 1, sep);
@@ -1222,6 +1251,12 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 
 	if (view->xdg_toplevel->base->initial_commit) {
 		view_place_initial(view);
+		wlr_xdg_toplevel_set_tiled(view->xdg_toplevel,
+			WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
+		if (view->deco && view->deco->deco) {
+			wlr_xdg_toplevel_decoration_v1_set_mode(
+				view->deco->deco, WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+		}
 		wlr_xdg_toplevel_set_size(view->xdg_toplevel, view->width, view->height);
 		return;
 	}
@@ -1229,7 +1264,8 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		struct wlr_box geo = {0};
 		wlr_xdg_surface_get_geometry(view->xdg_toplevel->base, &geo);
 		if (geo.width > 0 && geo.height > 0 &&
-				(geo.width != view->width || geo.height != view->height)) {
+				(geo.width != view->width || geo.height != view->height ||
+				 geo.x != view->geo_x || geo.y != view->geo_y)) {
 			view_update_decoration(view);
 		}
 	}
@@ -1264,6 +1300,9 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&view->request_maximize.link);
 	wl_list_remove(&view->request_fullscreen.link);
 
+	if (view->deco && view->deco->view == view) {
+		view->deco->view = NULL;
+	}
 	if (view->frame_tree) {
 		wlr_scene_node_destroy(&view->frame_tree->node);
 	}
@@ -1313,8 +1352,10 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 	view->frame_tree->node.data = view;
 	wlr_scene_node_set_enabled(&view->frame_tree->node, false);
 
-	view->border_rect = wlr_scene_rect_create(
-		view->frame_tree, 640, 400, COLOR_BORDER_INACTIVE);
+	for (int i = 0; i < 4; i++) {
+		view->border[i] = wlr_scene_rect_create(
+			view->frame_tree, BORDER_WIDTH, BORDER_WIDTH, COLOR_BORDER_INACTIVE);
+	}
 	view->titlebar_node = wlr_scene_buffer_create(view->frame_tree, NULL);
 	view->xdg_tree = wlr_scene_xdg_surface_create(view->frame_tree, xdg_toplevel->base);
 	xdg_toplevel->base->data = view->xdg_tree;
@@ -1392,6 +1433,9 @@ static void deco_request_mode(struct wl_listener *listener, void *data) {
 static void deco_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_decoration *d = wl_container_of(listener, d, destroy);
+	if (d->view && d->view->deco == d) {
+		d->view->deco = NULL;
+	}
 	wl_list_remove(&d->request_mode.link);
 	wl_list_remove(&d->destroy.link);
 	free(d);
@@ -1405,6 +1449,11 @@ static void server_new_xdg_decoration(struct wl_listener *listener, void *data) 
 		return;
 	}
 	d->deco = deco;
+	struct wlr_scene_tree *xdg_tree = deco->toplevel->base->data;
+	if (xdg_tree && xdg_tree->node.parent && xdg_tree->node.parent->node.data) {
+		d->view = xdg_tree->node.parent->node.data;
+		d->view->deco = d;
+	}
 	d->request_mode.notify = deco_request_mode;
 	wl_signal_add(&deco->events.request_mode, &d->request_mode);
 	d->destroy.notify = deco_destroy;

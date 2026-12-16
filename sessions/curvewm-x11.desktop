@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=CurveWM on yserver (X11)
 Comment=Curve Linux X11 desktop session on yserver
-Exec=/usr/bin/curvewm-x11
+Exec=/usr/bin/curvewm-x11 -s st
 Type=Application
 DesktopNames=curvewm-x11
