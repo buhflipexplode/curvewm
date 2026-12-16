@@ -147,9 +147,37 @@ export DISPLAY
 
 run_x11_wm() {
 	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
-		dbus-run-session -- "$@"
+		dbus-run-session -- sh -c '
+			rvd_pid=
+			cleanup_rvd() {
+				if [ -n "$rvd_pid" ] && kill -0 "$rvd_pid" 2>/dev/null; then
+					kill -TERM "$rvd_pid" 2>/dev/null || :
+					wait "$rvd_pid" 2>/dev/null || :
+				fi
+			}
+			trap cleanup_rvd EXIT INT TERM
+			if command -v runsvdir-user >/dev/null 2>&1; then
+				runsvdir-user >/dev/null 2>&1 &
+				rvd_pid=$!
+			fi
+			rc=0
+			"$@" || rc=$?
+			cleanup_rvd
+			exit "$rc"
+		' starty-session "$@"
 	else
-		"$@"
+		rvd_pid=
+		if command -v runsvdir-user >/dev/null 2>&1; then
+			runsvdir-user >/dev/null 2>&1 &
+			rvd_pid=$!
+		fi
+		rc=0
+		"$@" || rc=$?
+		if [ -n "$rvd_pid" ] && kill -0 "$rvd_pid" 2>/dev/null; then
+			kill -TERM "$rvd_pid" 2>/dev/null || :
+			wait "$rvd_pid" 2>/dev/null || :
+		fi
+		return "$rc"
 	fi
 }
 

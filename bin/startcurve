@@ -47,18 +47,34 @@ export XDG_RUNTIME_DIR
 export LIBSEAT_BACKEND XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU \
 	WLR_NO_HARDWARE_CURSORS WLR_RENDERER_ALLOW_SOFTWARE
 
-run_session() {
-	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
-		exec dbus-run-session -- "$@"
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_STARTCURVE_DBUS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+	_STARTCURVE_DBUS=1
+	export _STARTCURVE_DBUS
+	exec dbus-run-session -- "$0" "$@"
+fi
+
+runsvdir_pid=
+cleanup() {
+	if [ -n "$runsvdir_pid" ] && kill -0 "$runsvdir_pid" 2>/dev/null; then
+		kill -TERM "$runsvdir_pid" 2>/dev/null || :
+		wait "$runsvdir_pid" 2>/dev/null || :
 	fi
-	exec "$@"
 }
+trap cleanup EXIT INT TERM
 
+if command -v runsvdir-user >/dev/null 2>&1; then
+	runsvdir-user >/dev/null 2>&1 &
+	runsvdir_pid=$!
+fi
+
+rc=0
 if [ $# -gt 0 ]; then
-	run_session curvewm "$@"
+	curvewm "$@" || rc=$?
+elif [ -x /etc/curve-welcome.sh ]; then
+	curvewm -s "foot /etc/curve-welcome.sh" || rc=$?
+else
+	curvewm -s "$TERMINAL" || rc=$?
 fi
 
-if [ -x /etc/curve-welcome.sh ]; then
-	run_session curvewm -s "foot /etc/curve-welcome.sh"
-fi
-run_session curvewm -s "$TERMINAL"
+cleanup
+exit "$rc"
