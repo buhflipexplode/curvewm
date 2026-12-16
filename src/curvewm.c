@@ -2786,8 +2786,18 @@ int main(int argc, char *argv[]) {
 
 	if (enable_yserver && start_yserver_rootless(&server)) {
 		server.pending_startup_cmd = startup_cmd;
-	} else if (startup_cmd) {
-		spawn_command(startup_cmd);
+	} else {
+		if (getenv("DBUS_SESSION_BUS_ADDRESS") &&
+				access("/usr/bin/dbus-update-activation-environment", X_OK) == 0) {
+			if (getenv("DISPLAY")) {
+				spawn_command("dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE");
+			} else {
+				spawn_command("dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE");
+			}
+		}
+		if (startup_cmd) {
+			spawn_command(startup_cmd);
+		}
 	}
 
 	wlr_log(WLR_INFO, "curvewm running on WAYLAND_DISPLAY=%s", socket);

@@ -54,6 +54,10 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_STARTCURVE_X11_DBUS:-}" ] 
 	exec dbus-run-session -- "$0" "$@"
 fi
 
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-update-activation-environment >/dev/null 2>&1; then
+	dbus-update-activation-environment DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE >/dev/null 2>&1 || :
+fi
+
 runsvdir_pid=
 cleanup() {
 	if [ -n "$runsvdir_pid" ] && kill -0 "$runsvdir_pid" 2>/dev/null; then
