@@ -19,7 +19,11 @@ is a minimal Wayland compositor and stacking window manager built on
 and
 .Sy fcft .
 It provides a desktop background, a 28-pixel top status bar displaying the
-focused window title, keybinding hints, and UTC clock, server-side window
+focused window title, keybinding hints, UTC clock, and a clickable
+.Ic Logout
+button that invokes
+.Ic curve-logout ,
+server-side window
 borders and titlebars for
 .Sq xdg_toplevel
 surfaces, and
@@ -122,6 +126,7 @@ Directory in which the Wayland display socket is created.
 .Ex -std
 .Sh SEE ALSO
 .Ic curvewm-x11 ,
+.Ic curve-logout ,
 .Ic startcurve ,
 .Ic starty ,
 .Ic foot ,

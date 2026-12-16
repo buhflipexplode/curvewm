@@ -1,0 +1,132 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# curve-logout - Logout and power menu utility for CurveWM (Wayland and X11).
+set -eu
+
+usage() {
+	cat <<'EOF'
+Usage: curve-logout [logout|--now|lock|--lock|reboot|--reboot|poweroff|--poweroff|-h|--help]
+
+Without arguments, opens an interactive Logout / Power Menu via fuzzel (Wayland)
+or dmenu (X11), falling back to immediate logout if neither launcher is installed.
+EOF
+}
+
+signal_wm() {
+	target=$1
+	uid=$(id -u)
+	found=0
+	for p in /proc/[0-9]*; do
+		[ -r "$p/comm" ] || continue
+		read -r comm <"$p/comm" 2>/dev/null || continue
+		[ "$comm" = "$target" ] || continue
+		owner=$(stat -c %u "$p" 2>/dev/null || echo "")
+		[ "$owner" = "$uid" ] || continue
+		pid=${p#/proc/}
+		if kill -TERM "$pid" 2>/dev/null; then
+			found=1
+		fi
+	done
+	[ "$found" -eq 1 ]
+}
+
+do_logout() {
+	if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+		signal_wm curvewm && return 0
+	fi
+	if [ -n "${DISPLAY:-}" ]; then
+		signal_wm curvewm-x11 && return 0
+	fi
+	signal_wm curvewm && return 0
+	signal_wm curvewm-x11 && return 0
+	echo "curve-logout: no active curvewm or curvewm-x11 session found" >&2
+	return 1
+}
+
+do_lock() {
+	if [ -x /usr/lib/curvewm/curve-hotkey ]; then
+		exec /usr/lib/curvewm/curve-hotkey lock
+	fi
+	echo "curve-logout: /usr/lib/curvewm/curve-hotkey not found" >&2
+	exit 1
+}
+
+do_power() {
+	act=$1
+	if [ -S /run/dbus/system_bus_socket ] && command -v loginctl >/dev/null 2>&1; then
+		loginctl "$act" >/dev/null 2>&1 && return 0
+	fi
+	if command -v sudo >/dev/null 2>&1; then
+		sudo -n "/usr/sbin/$act" >/dev/null 2>&1 && return 0
+	fi
+	if [ -x "/usr/sbin/$act" ]; then
+		"/usr/sbin/$act" && return 0
+	fi
+	if command -v "$act" >/dev/null 2>&1; then
+		"$act" && return 0
+	fi
+	echo "curve-logout: unable to execute $act (requires elogind or root/sudo)" >&2
+	return 1
+}
+
+if [ $# -gt 0 ]; then
+	case "$1" in
+	--now|logout)
+		do_logout
+		exit $?
+		;;
+	--lock|lock)
+		do_lock
+		;;
+	--reboot|reboot)
+		do_power reboot
+		exit $?
+		;;
+	--poweroff|poweroff)
+		do_power poweroff
+		exit $?
+		;;
+	-h|--help)
+		usage
+		exit 0
+		;;
+	*)
+		usage >&2
+		exit 1
+		;;
+	esac
+fi
+
+menu_items='Logout
+Lock Screen
+Reboot
+Power Off'
+
+choice=""
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v fuzzel >/dev/null 2>&1; then
+	choice=$(printf '%s\n' "$menu_items" | fuzzel --dmenu --prompt="Power: " --lines=4 --width=24) || exit 0
+elif [ -n "${DISPLAY:-}" ] && command -v dmenu >/dev/null 2>&1; then
+	choice=$(printf '%s\n' "$menu_items" | dmenu -i -p "Power:" -nb "#181416" -nf "#f5eaea" -sb "#ea8383" -sf "#181416") || exit 0
+else
+	do_logout
+	exit $?
+fi
+
+case "$choice" in
+"Logout")
+	do_logout
+	;;
+"Lock Screen")
+	do_lock
+	;;
+"Reboot")
+	do_power reboot
+	;;
+"Power Off")
+	do_power poweroff
+	;;
+*)
+	exit 0
+	;;
+esac

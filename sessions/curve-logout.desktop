@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Logout / Power Menu
+Comment=Log out of CurveWM, lock screen, reboot, or power off
+Exec=/usr/bin/curve-logout
+Icon=system-log-out
+Terminal=false
+Categories=System;
+Keywords=logout;power;shutdown;reboot;lock;exit;

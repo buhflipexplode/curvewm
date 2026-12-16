@@ -86,6 +86,7 @@ struct x11_wm {
 
 	struct fcft_font *font;
 	struct fcft_font *font_bold;
+	int logout_btn_x;
 	char last_clock[16];
 	bool running;
 };
@@ -279,6 +280,21 @@ static void draw_bar(struct x11_wm *wm) {
 		fill_rect_argb(pixels, w, h, badge_x, 4, 3, h - 9, 0xffea8383);
 		draw_text(dst, f_bold, brand, badge_x + 10, baseline, badge_x + badge_w - 4, 0xfffdf2f2);
 
+		const char *logout_lbl = "Logout";
+		int logout_tw = measure_text(f_bold, logout_lbl);
+		int btn_w = (logout_tw > 0 ? logout_tw : 50) + 18;
+		int btn_h = h - 9;
+		int btn_y = 4;
+		int btn_x = w - btn_w - 8;
+		if (btn_x < 0) btn_x = 0;
+		fill_rect_argb(pixels, w, h, btn_x, btn_y, btn_w, btn_h, 0xffea8383);
+		if (btn_w > 2 && btn_h > 2) {
+			fill_rect_argb(pixels, w, h, btn_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0xff181416);
+		}
+		int btn_tx = btn_x + (btn_w - (logout_tw > 0 ? logout_tw : 50)) / 2;
+		draw_text(dst, f_bold, logout_lbl, btn_tx, baseline, btn_x + btn_w - 3, 0xffea8383);
+		wm->logout_btn_x = btn_x;
+
 		char clock_str[16];
 		format_utc_clock(clock_str, sizeof(clock_str));
 		snprintf(wm->last_clock, sizeof(wm->last_clock), "%s", clock_str);
@@ -286,21 +302,22 @@ static void draw_bar(struct x11_wm *wm) {
 		char right_str[160];
 		snprintf(right_str, sizeof(right_str),
 			"Alt+Enter: Terminal  Alt+D: Run  Alt+Q: Close  |  %s", clock_str);
+		int right_limit = btn_x - 12;
 		int right_w = measure_text(f_main, right_str);
-		int right_x = w - right_w - 12;
+		int right_x = right_limit - right_w;
 		if (right_x < badge_x + badge_w + 16) {
 			snprintf(right_str, sizeof(right_str), "%s", clock_str);
 			right_w = measure_text(f_main, right_str);
-			right_x = w - right_w - 12;
+			right_x = right_limit - right_w;
 		}
-		if (right_x > badge_x + badge_w + 8) {
-			draw_text(dst, f_main, right_str, right_x, baseline, w - 8, 0xffd4bfc1);
+		if (right_x > badge_x + badge_w + 8 && right_limit > right_x) {
+			draw_text(dst, f_main, right_str, right_x, baseline, right_limit, 0xffd4bfc1);
 		}
 
 		const char *title = (wm->focused && wm->focused->title[0])
 			? wm->focused->title : "Curve X11 Desktop";
 		int left_bound = badge_x + badge_w + 16;
-		int right_bound = right_x - 16;
+		int right_bound = (right_x > badge_x + badge_w + 8 ? right_x : btn_x) - 16;
 		if (right_bound > left_bound + 40) {
 			int title_w = measure_text(f_main, title);
 			int avail = right_bound - left_bound;
@@ -750,6 +767,12 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 }
 
 static void handle_button_press(struct x11_wm *wm, xcb_button_press_event_t *ev) {
+	if (ev->event == wm->bar_win) {
+		if (ev->detail == 1 && wm->logout_btn_x > 0 && ev->event_x >= wm->logout_btn_x) {
+			spawn_command("/usr/bin/curve-logout");
+		}
+		return;
+	}
 	struct x11_client *c = find_client(wm, ev->event);
 	if (!c && ev->child != XCB_NONE) {
 		c = find_client(wm, ev->child);
@@ -868,9 +891,16 @@ int main(int argc, char *argv[]) {
 	setenv("TERMINAL", resolve_x11_terminal(), 1);
 	setenv("MENU", resolve_x11_menu(), 1);
 
-	signal(SIGINT, on_term_sig);
-	signal(SIGTERM, on_term_sig);
-	signal(SIGCHLD, on_chld_sig);
+	struct sigaction sa_term;
+	memset(&sa_term, 0, sizeof(sa_term));
+	sa_term.sa_handler = on_term_sig;
+	sigaction(SIGINT, &sa_term, NULL);
+	sigaction(SIGTERM, &sa_term, NULL);
+	struct sigaction sa_chld;
+	memset(&sa_chld, 0, sizeof(sa_chld));
+	sa_chld.sa_handler = on_chld_sig;
+	sa_chld.sa_flags = SA_RESTART;
+	sigaction(SIGCHLD, &sa_chld, NULL);
 
 	struct x11_wm wm = {0};
 	wm.running = true;
@@ -940,7 +970,7 @@ int main(int argc, char *argv[]) {
 	uint32_t bar_vals[3] = {
 		0x00161214u,
 		1,
-		XCB_EVENT_MASK_EXPOSURE
+		XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS
 	};
 	xcb_create_window(wm.conn, wm.depth, wm.bar_win, wm.root,
 		0, 0, wm.screen_w, BAR_HEIGHT, 0,
