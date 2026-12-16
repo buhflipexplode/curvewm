@@ -31,6 +31,7 @@
 #define BORDER_WIDTH    2
 #define MIN_WIN_WIDTH   160
 #define MIN_WIN_HEIGHT  100
+#define HOTKEY_BIN      "/usr/lib/curvewm/curve-hotkey"
 
 /* Curve Linux warm charcoal + #EA8383 rose brand palette (0x00RRGGBB / 0xAARRGGBB) */
 #define PIX_DESKTOP_BG      0x00181416u
@@ -597,14 +598,24 @@ static void grab_key_variants(struct x11_wm *wm, xcb_keysym_t sym,
 
 static void setup_key_grabs(struct x11_wm *wm) {
 	xcb_ungrab_key(wm->conn, XCB_GRAB_ANY, wm->root, XCB_MOD_MASK_ANY);
-	grab_key_variants(wm, XKB_KEY_Return,       36,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_KP_Enter,     104, XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_d,            40,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_q,            24,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_f,            41,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_Tab,          23,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_ISO_Left_Tab, 23,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
-	grab_key_variants(wm, XKB_KEY_e,            26,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
+	grab_key_variants(wm, XKB_KEY_Return,               36,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_KP_Enter,             104, XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_d,                    40,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_q,                    24,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_f,                    41,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_Tab,                  23,  XCB_MOD_MASK_1);
+	grab_key_variants(wm, XKB_KEY_ISO_Left_Tab,         23,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
+	grab_key_variants(wm, XKB_KEY_e,                    26,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
+	grab_key_variants(wm, XKB_KEY_l,                    46,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
+	grab_key_variants(wm, XKB_KEY_XF86AudioMute,        121, 0);
+	grab_key_variants(wm, XKB_KEY_XF86AudioLowerVolume, 122, 0);
+	grab_key_variants(wm, XKB_KEY_XF86AudioRaiseVolume, 123, 0);
+	grab_key_variants(wm, XKB_KEY_XF86AudioMicMute,     198, 0);
+	grab_key_variants(wm, XKB_KEY_XF86MonBrightnessDown,232, 0);
+	grab_key_variants(wm, XKB_KEY_XF86MonBrightnessUp,  233, 0);
+	grab_key_variants(wm, XKB_KEY_Print,                107, 0);
+	grab_key_variants(wm, XKB_KEY_Print,                107, XCB_MOD_MASK_SHIFT);
+	grab_key_variants(wm, XKB_KEY_Sys_Req,              107, XCB_MOD_MASK_SHIFT);
 	xcb_flush(wm->conn);
 }
 
@@ -617,6 +628,14 @@ static xcb_keysym_t fallback_evdev_keysym(xcb_keycode_t code) {
 	case 41:  return XKB_KEY_f;
 	case 23:  return XKB_KEY_Tab;
 	case 26:  return XKB_KEY_e;
+	case 46:  return XKB_KEY_l;
+	case 107: return XKB_KEY_Print;
+	case 121: return XKB_KEY_XF86AudioMute;
+	case 122: return XKB_KEY_XF86AudioLowerVolume;
+	case 123: return XKB_KEY_XF86AudioRaiseVolume;
+	case 198: return XKB_KEY_XF86AudioMicMute;
+	case 232: return XKB_KEY_XF86MonBrightnessDown;
+	case 233: return XKB_KEY_XF86MonBrightnessUp;
 	default:  return XCB_NO_SYMBOL;
 	}
 }
@@ -660,11 +679,44 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 		sym = fallback_evdev_keysym(ev->detail);
 	}
 
+	switch (sym) {
+	case XKB_KEY_XF86AudioRaiseVolume:
+		spawn_command(HOTKEY_BIN " vol-up");
+		return;
+	case XKB_KEY_XF86AudioLowerVolume:
+		spawn_command(HOTKEY_BIN " vol-down");
+		return;
+	case XKB_KEY_XF86AudioMute:
+		spawn_command(HOTKEY_BIN " vol-mute");
+		return;
+	case XKB_KEY_XF86AudioMicMute:
+		spawn_command(HOTKEY_BIN " mic-mute");
+		return;
+	case XKB_KEY_XF86MonBrightnessUp:
+		spawn_command(HOTKEY_BIN " bright-up");
+		return;
+	case XKB_KEY_XF86MonBrightnessDown:
+		spawn_command(HOTKEY_BIN " bright-down");
+		return;
+	case XKB_KEY_Print:
+	case XKB_KEY_Sys_Req:
+		spawn_command((mods & XCB_MOD_MASK_SHIFT)
+			? HOTKEY_BIN " screenshot-region"
+			: HOTKEY_BIN " screenshot");
+		return;
+	default:
+		break;
+	}
+
 	if (!(mods & XCB_MOD_MASK_1)) {
 		return;
 	}
 	if ((mods & XCB_MOD_MASK_SHIFT) && (sym == XKB_KEY_e || sym == XKB_KEY_E)) {
 		wm->running = false;
+		return;
+	}
+	if ((mods & XCB_MOD_MASK_SHIFT) && (sym == XKB_KEY_l || sym == XKB_KEY_L)) {
+		spawn_command(HOTKEY_BIN " lock");
 		return;
 	}
 	switch (sym) {

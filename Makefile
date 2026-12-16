@@ -41,22 +41,26 @@ yserver-wrap: src/yserver-wrap.c
 install: $(TARGETS)
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)/man1 $(DESTDIR)$(PREFIX)/share/licenses/curvewm \
 		$(DESTDIR)$(PREFIX)/lib/curvewm \
-		$(DESTDIR)$(PREFIX)/share/wayland-sessions $(DESTDIR)$(PREFIX)/share/xsessions
+		$(DESTDIR)$(PREFIX)/share/wayland-sessions $(DESTDIR)$(PREFIX)/share/xsessions \
+		$(DESTDIR)$(PREFIX)/share/xdg-desktop-portal
 	install -m 755 curvewm $(DESTDIR)$(BINDIR)/curvewm
 	install -m 4755 yserver-wrap $(DESTDIR)$(PREFIX)/lib/curvewm/yserver-wrap
+	install -m 755 bin/curve-hotkey $(DESTDIR)$(PREFIX)/lib/curvewm/curve-hotkey
 	install -m 755 bin/startcurve $(DESTDIR)$(BINDIR)/startcurve
+	install -m 755 bin/startcurve-x11 $(DESTDIR)$(BINDIR)/startcurve-x11
 	install -m 755 bin/starty $(DESTDIR)$(BINDIR)/starty
 	install -m 644 man/curvewm.1 $(DESTDIR)$(MANDIR)/man1/curvewm.1
 	install -m 644 man/curvewm-x11.1 $(DESTDIR)$(MANDIR)/man1/curvewm-x11.1
 	install -m 644 sessions/curvewm.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions/curvewm.desktop
 	install -m 644 sessions/curvewm-x11.desktop $(DESTDIR)$(PREFIX)/share/xsessions/curvewm-x11.desktop
+	install -m 644 sessions/curvewm-portals.conf $(DESTDIR)$(PREFIX)/share/xdg-desktop-portal/curvewm-portals.conf
 	install -m 644 COPYING $(DESTDIR)$(PREFIX)/share/licenses/curvewm/COPYING
 	if [ -f curvewm-x11 ]; then install -m 755 curvewm-x11 $(DESTDIR)$(BINDIR)/curvewm-x11; fi
 
 check: $(TARGETS)
 	./curvewm -h >/dev/null 2>&1
 	if [ -f curvewm-x11 ]; then ./curvewm-x11 -h >/dev/null 2>&1; fi
-	if command -v oksh >/dev/null 2>&1; then oksh -n bin/startcurve && oksh -n bin/starty; fi
+	if command -v oksh >/dev/null 2>&1; then oksh -n bin/startcurve && oksh -n bin/startcurve-x11 && oksh -n bin/starty && oksh -n bin/curve-hotkey; fi
 	if command -v mandoc >/dev/null 2>&1; then mandoc -Tlint man/curvewm.1 && mandoc -Tlint man/curvewm-x11.1; fi
 
 clean:

@@ -149,46 +149,12 @@ fi
 DISPLAY=":${disp_num}"
 export DISPLAY
 
-run_x11_wm() {
-	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
-		dbus-run-session -- sh -c '
-			rvd_pid=
-			cleanup_rvd() {
-				if [ -n "$rvd_pid" ] && kill -0 "$rvd_pid" 2>/dev/null; then
-					kill -TERM "$rvd_pid" 2>/dev/null || :
-					wait "$rvd_pid" 2>/dev/null || :
-				fi
-			}
-			trap cleanup_rvd EXIT INT TERM
-			if command -v runsvdir-user >/dev/null 2>&1; then
-				runsvdir-user >/dev/null 2>&1 &
-				rvd_pid=$!
-			fi
-			rc=0
-			"$@" || rc=$?
-			cleanup_rvd
-			exit "$rc"
-		' starty-session "$@"
-	else
-		rvd_pid=
-		if command -v runsvdir-user >/dev/null 2>&1; then
-			runsvdir-user >/dev/null 2>&1 &
-			rvd_pid=$!
-		fi
-		rc=0
-		"$@" || rc=$?
-		if [ -n "$rvd_pid" ] && kill -0 "$rvd_pid" 2>/dev/null; then
-			kill -TERM "$rvd_pid" 2>/dev/null || :
-			wait "$rvd_pid" 2>/dev/null || :
-		fi
-		return "$rc"
-	fi
-}
-
-if [ $# -gt 0 ]; then
-	run_x11_wm curvewm-x11 "$@"
+if command -v startcurve-x11 >/dev/null 2>&1; then
+	startcurve-x11 "$@"
+elif [ $# -gt 0 ]; then
+	curvewm-x11 "$@"
 elif [ -x /etc/curve-welcome.sh ]; then
-	run_x11_wm curvewm-x11 -s "$TERMINAL -e /etc/curve-welcome.sh"
+	curvewm-x11 -s "$TERMINAL -e /etc/curve-welcome.sh"
 else
-	run_x11_wm curvewm-x11 -s "$TERMINAL"
+	curvewm-x11 -s "$TERMINAL"
 fi

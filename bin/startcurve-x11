@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# startcurve-x11 - Launch the Curve Linux X11 desktop session (curvewm-x11)
+# with XDG_RUNTIME_DIR, D-Bus session bus, and runsvdir-user parity.
+set -eu
+
+uid=$(id -u)
+ensure_runtime_dir() {
+	d=$1
+	if [ -d "$d" ] && [ ! -L "$d" ]; then
+		owner=$(stat -c %u "$d" 2>/dev/null || echo "")
+		if [ "$owner" = "$uid" ] && [ -w "$d" ]; then
+			chmod 0700 "$d" 2>/dev/null || :
+			return 0
+		fi
+		return 1
+	fi
+	if mkdir -p "$d" 2>/dev/null && [ -d "$d" ] && [ ! -L "$d" ]; then
+		owner=$(stat -c %u "$d" 2>/dev/null || echo "")
+		if [ "$owner" = "$uid" ]; then
+			chmod 0700 "$d" 2>/dev/null || :
+			return 0
+		fi
+	fi
+	return 1
+}
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+	XDG_RUNTIME_DIR="/run/user/$uid"
+fi
+if ! ensure_runtime_dir "$XDG_RUNTIME_DIR"; then
+	XDG_RUNTIME_DIR="/tmp/xdg-runtime-$uid"
+	if ! ensure_runtime_dir "$XDG_RUNTIME_DIR"; then
+		echo "startcurve-x11: unable to prepare XDG_RUNTIME_DIR ($XDG_RUNTIME_DIR)" >&2
+		exit 1
+	fi
+fi
+export XDG_RUNTIME_DIR
+
+: "${XDG_SESSION_TYPE:=x11}"
+: "${XDG_CURRENT_DESKTOP:=curvewm-x11}"
+case "${TERMINAL:-}" in
+''|foot|footclient) TERMINAL=st ;;
+esac
+case "${MENU:-}" in
+''|fuzzel|wofi|tofi|bemenu-wayland) MENU=dmenu_run ;;
+esac
+export XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU
+
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_STARTCURVE_X11_DBUS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+	_STARTCURVE_X11_DBUS=1
+	export _STARTCURVE_X11_DBUS
+	exec dbus-run-session -- "$0" "$@"
+fi
+
+runsvdir_pid=
+cleanup() {
+	if [ -n "$runsvdir_pid" ] && kill -0 "$runsvdir_pid" 2>/dev/null; then
+		kill -TERM "$runsvdir_pid" 2>/dev/null || :
+		wait "$runsvdir_pid" 2>/dev/null || :
+	fi
+}
+trap cleanup EXIT INT TERM
+
+if command -v runsvdir-user >/dev/null 2>&1; then
+	runsvdir-user >/dev/null 2>&1 &
+	runsvdir_pid=$!
+fi
+
+rc=0
+if [ $# -gt 0 ]; then
+	curvewm-x11 "$@" || rc=$?
+elif [ -x /etc/curve-welcome.sh ]; then
+	curvewm-x11 -s "$TERMINAL -e /etc/curve-welcome.sh" || rc=$?
+else
+	curvewm-x11 -s "$TERMINAL" || rc=$?
+fi
+
+cleanup
+exit "$rc"
