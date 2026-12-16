@@ -621,6 +621,36 @@ static xcb_keysym_t fallback_evdev_keysym(xcb_keycode_t code) {
 	}
 }
 
+static const char *resolve_x11_terminal(void) {
+	const char *term = getenv("CURVEWM_X11_TERMINAL");
+	if (term && *term) {
+		return term;
+	}
+	term = getenv("TERMINAL");
+	if (term && *term &&
+			strcmp(term, "foot") != 0 &&
+			strcmp(term, "footclient") != 0) {
+		return term;
+	}
+	return "st";
+}
+
+static const char *resolve_x11_menu(void) {
+	const char *menu = getenv("CURVEWM_X11_MENU");
+	if (menu && *menu) {
+		return menu;
+	}
+	menu = getenv("MENU");
+	if (menu && *menu &&
+			strcmp(menu, "fuzzel") != 0 &&
+			strcmp(menu, "wofi") != 0 &&
+			strcmp(menu, "tofi") != 0 &&
+			strcmp(menu, "bemenu-wayland") != 0) {
+		return menu;
+	}
+	return "dmenu_run";
+}
+
 static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	uint16_t mods = (ev->state & 0x00ffu) & ~LOCK_IGNORE_MASK;
 	xcb_keysym_t sym = wm->keysyms
@@ -639,17 +669,13 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	}
 	switch (sym) {
 	case XKB_KEY_Return:
-	case XKB_KEY_KP_Enter: {
-		const char *term = getenv("TERMINAL");
-		spawn_command((term && *term) ? term : "st");
+	case XKB_KEY_KP_Enter:
+		spawn_command(resolve_x11_terminal());
 		break;
-	}
 	case XKB_KEY_d:
-	case XKB_KEY_D: {
-		const char *menu = getenv("MENU");
-		spawn_command((menu && *menu) ? menu : "dmenu_run");
+	case XKB_KEY_D:
+		spawn_command(resolve_x11_menu());
 		break;
-	}
 	case XKB_KEY_q:
 	case XKB_KEY_Q:
 		close_client(wm, wm->focused);
@@ -786,6 +812,9 @@ int main(int argc, char *argv[]) {
 			return 1;
 		}
 	}
+
+	setenv("TERMINAL", resolve_x11_terminal(), 1);
+	setenv("MENU", resolve_x11_menu(), 1);
 
 	signal(SIGINT, on_term_sig);
 	signal(SIGTERM, on_term_sig);

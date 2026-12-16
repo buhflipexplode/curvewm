@@ -316,6 +316,20 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 
+	/* Ensure /tmp/.X11-unix exists with world-writable sticky mode 1777 so
+	 * running yserver as root does not leave a 0755 dir blocking rootless
+	 * user X servers later. */
+	{
+		struct stat xst;
+		if (lstat("/tmp/.X11-unix", &xst) != 0) {
+			if (mkdir("/tmp/.X11-unix", 01777) == 0) {
+				(void)chmod("/tmp/.X11-unix", 01777);
+			}
+		} else if (S_ISDIR(xst.st_mode) && !S_ISLNK(xst.st_mode) && xst.st_uid == 0) {
+			(void)chmod("/tmp/.X11-unix", 01777);
+		}
+	}
+
 	if (ctrl_fd < 0) {
 		execve(YSERVER_BIN, yargv, yenvp);
 		perror("yserver-wrap: execve");

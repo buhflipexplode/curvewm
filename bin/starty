@@ -44,8 +44,12 @@ fi
 
 : "${XDG_SESSION_TYPE:=x11}"
 : "${XDG_CURRENT_DESKTOP:=curvewm-x11}"
-: "${TERMINAL:=st}"
-: "${MENU:=dmenu_run}"
+case "${TERMINAL:-}" in
+''|foot|footclient) TERMINAL=st ;;
+esac
+case "${MENU:-}" in
+''|fuzzel|wofi|tofi|bemenu-wayland) MENU=dmenu_run ;;
+esac
 : "${YSERVER_ALLOW_SOFTWARE_VULKAN:=1}"
 export XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU YSERVER_ALLOW_SOFTWARE_VULKAN
 
