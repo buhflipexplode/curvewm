@@ -6,10 +6,11 @@ set -eu
 
 usage() {
 	cat <<'EOF'
-Usage: curve-logout [logout|--now|lock|--lock|reboot|--reboot|poweroff|--poweroff|-h|--help]
+Usage: curve-logout [logout|--now|lock|--lock|reboot|--reboot|suspend|--suspend|poweroff|--poweroff|-h|--help]
 
 Without arguments, opens an interactive Logout / Power Menu via fuzzel (Wayland)
-or dmenu (X11), falling back to immediate logout if neither launcher is installed.
+or dmenu (X11) with Pebble icons, falling back to immediate logout if neither
+launcher is installed.
 EOF
 }
 
@@ -52,10 +53,30 @@ do_lock() {
 	exit 1
 }
 
+do_suspend() {
+	if [ -S /run/dbus/system_bus_socket ] && command -v loginctl >/dev/null 2>&1; then
+		loginctl suspend >/dev/null 2>&1 && return 0
+	fi
+	if [ -w /sys/power/state ]; then
+		printf 'mem\n' >/sys/power/state && return 0
+	fi
+	if command -v doas >/dev/null 2>&1; then
+		doas -n /bin/sh -c 'printf "mem\n" >/sys/power/state' >/dev/null 2>&1 && return 0
+	fi
+	if command -v sudo >/dev/null 2>&1; then
+		sudo -n /bin/sh -c 'printf "mem\n" >/sys/power/state' >/dev/null 2>&1 && return 0
+	fi
+	echo "curve-logout: unable to suspend (requires elogind or root/doas/sudo)" >&2
+	return 1
+}
+
 do_power() {
 	act=$1
 	if [ -S /run/dbus/system_bus_socket ] && command -v loginctl >/dev/null 2>&1; then
 		loginctl "$act" >/dev/null 2>&1 && return 0
+	fi
+	if command -v doas >/dev/null 2>&1; then
+		doas -n "/usr/sbin/$act" >/dev/null 2>&1 && return 0
 	fi
 	if command -v sudo >/dev/null 2>&1; then
 		sudo -n "/usr/sbin/$act" >/dev/null 2>&1 && return 0
@@ -66,7 +87,7 @@ do_power() {
 	if command -v "$act" >/dev/null 2>&1; then
 		"$act" && return 0
 	fi
-	echo "curve-logout: unable to execute $act (requires elogind or root/sudo)" >&2
+	echo "curve-logout: unable to execute $act (requires elogind or root/doas/sudo)" >&2
 	return 1
 }
 
@@ -81,6 +102,10 @@ if [ $# -gt 0 ]; then
 		;;
 	--reboot|reboot)
 		do_power reboot
+		exit $?
+		;;
+	--suspend|suspend)
+		do_suspend
 		exit $?
 		;;
 	--poweroff|poweroff)
@@ -98,32 +123,41 @@ if [ $# -gt 0 ]; then
 	esac
 fi
 
-menu_items='Logout
-Lock Screen
-Reboot
-Power Off'
+# Pebble icons (UTF-8 octal escapes):
+# U+E006 logout, U+E004 lock, U+E001 reboot, U+E002 suspend, U+E000 power
+ic_logout=$(printf '\356\200\206')
+ic_lock=$(printf '\356\200\204')
+ic_reboot=$(printf '\356\200\201')
+ic_suspend=$(printf '\356\200\202')
+ic_power=$(printf '\356\200\200')
+
+menu_items=$(printf '%s  Logout\n%s  Lock Screen\n%s  Reboot\n%s  Suspend\n%s  Power Off' \
+	"$ic_logout" "$ic_lock" "$ic_reboot" "$ic_suspend" "$ic_power")
 
 choice=""
 if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v fuzzel >/dev/null 2>&1; then
-	choice=$(printf '%s\n' "$menu_items" | fuzzel --dmenu --prompt="Power: " --lines=4 --width=24) || exit 0
+	choice=$(printf '%s\n' "$menu_items" | fuzzel --dmenu --prompt="$ic_power Power: " --lines=5 --width=24) || exit 0
 elif [ -n "${DISPLAY:-}" ] && command -v dmenu >/dev/null 2>&1; then
-	choice=$(printf '%s\n' "$menu_items" | dmenu -i -p "Power:" -nb "#181416" -nf "#f5eaea" -sb "#ea8383" -sf "#181416") || exit 0
+	choice=$(printf '%s\n' "$menu_items" | dmenu -i -fn "monospace:size=11" -p "$ic_power Power:" -nb "#181416" -nf "#f5eaea" -sb "#ea8383" -sf "#181416") || exit 0
 else
 	do_logout
 	exit $?
 fi
 
 case "$choice" in
-"Logout")
+*"Logout"*)
 	do_logout
 	;;
-"Lock Screen")
+*"Lock Screen"*)
 	do_lock
 	;;
-"Reboot")
+*"Reboot"*)
 	do_power reboot
 	;;
-"Power Off")
+*"Suspend"*)
+	do_suspend
+	;;
+*"Power Off"*)
 	do_power poweroff
 	;;
 *)

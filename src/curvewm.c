@@ -71,6 +71,15 @@
 #define HOTKEY_BIN          "/usr/lib/curvewm/curve-hotkey"
 #define XWAYLAND_BIN        "/usr/bin/Xwayland"
 
+/* Pebble icon font glyphs (U+E000..U+E15A) */
+#define PEBBLE_CURVE        "\xee\x85\x9a" /* U+E15A curve-linux */
+#define PEBBLE_LOGOUT       "\xee\x80\x86" /* U+E006 logout */
+#define PEBBLE_APP_GRID     "\xee\x80\x8c" /* U+E00C app-grid */
+#define PEBBLE_WS_ACTIVE    "\xee\x80\xa0" /* U+E020 ws-active */
+#define PEBBLE_WIN_CLOSE    "\xee\x80\xae" /* U+E02E win-close */
+#define PEBBLE_CLOCK        "\xee\x83\x84" /* U+E0C4 clock */
+#define PEBBLE_TERMINAL     "\xee\x84\xb0" /* U+E130 app-terminal */
+
 /* Curve Linux warm charcoal + #EA8383 rose brand palette */
 static const float COLOR_DESKTOP_BG[4]      = { 24.0f / 255.0f,  20.0f / 255.0f,  22.0f / 255.0f,  1.0f }; /* #181416 */
 static const float COLOR_BORDER_ACTIVE[4]   = { 234.0f / 255.0f, 131.0f / 255.0f, 131.0f / 255.0f, 1.0f }; /* #ea8383 */
@@ -675,19 +684,31 @@ static void update_status_bar(struct curve_server *server) {
 			baseline = (BAR_HEIGHT - 1 + f_main->ascent - f_main->descent) / 2;
 		}
 
-		/* Left: "Curve Linux" pill badge */
+		/* Left: Curve Linux pill badge with Pebble Curve glyph (#EA8383) */
+		const char *logo_icon = PEBBLE_CURVE;
 		const char *brand = "Curve Linux";
+		int logo_w = measure_text(f_main, logo_icon);
 		int brand_w = measure_text(f_bold, brand);
+		int logo_gap = (logo_w > 0) ? 5 : 0;
 		int badge_x = 8;
-		int badge_w = (brand_w > 0 ? brand_w : 88) + 18;
+		int badge_w = logo_w + logo_gap + (brand_w > 0 ? brand_w : 88) + 20;
 		fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, badge_x, 4, badge_w, BAR_HEIGHT - 9, 0xff2e2022);
 		fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT, badge_x, 4, 3, BAR_HEIGHT - 9, 0xffea8383);
-		draw_text(dst, f_bold, brand, badge_x + 10, baseline, badge_x + badge_w - 4, 0xfffdf2f2);
+		int badge_tx = badge_x + 10;
+		if (logo_w > 0) {
+			draw_text(dst, f_main, logo_icon, badge_tx, baseline, badge_x + badge_w - 4, 0xffea8383);
+			badge_tx += logo_w + logo_gap;
+		}
+		draw_text(dst, f_bold, brand, badge_tx, baseline, badge_x + badge_w - 4, 0xfffdf2f2);
 
 		/* Far right: clickable [Logout] button/pill (#EA8383 accent on #181416 charcoal) */
+		const char *logout_icon = PEBBLE_LOGOUT;
 		const char *logout_lbl = "Logout";
+		int logout_iw = measure_text(f_main, logout_icon);
 		int logout_tw = measure_text(f_bold, logout_lbl);
-		int btn_w = (logout_tw > 0 ? logout_tw : 50) + 18;
+		int logout_gap = (logout_iw > 0) ? 5 : 0;
+		int logout_total = logout_iw + logout_gap + (logout_tw > 0 ? logout_tw : 50);
+		int btn_w = logout_total + 18;
 		int btn_h = BAR_HEIGHT - 9;
 		int btn_y = 4;
 		int btn_x = out_w - btn_w - 8;
@@ -699,40 +720,68 @@ static void update_status_bar(struct curve_server *server) {
 			fill_rect_argb(buf->pixels, out_w, BAR_HEIGHT,
 				btn_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0xff181416);
 		}
-		int btn_tx = btn_x + (btn_w - (logout_tw > 0 ? logout_tw : 50)) / 2;
+		int btn_tx = btn_x + (btn_w - logout_total) / 2;
+		if (logout_iw > 0) {
+			draw_text(dst, f_main, logout_icon, btn_tx, baseline, btn_x + btn_w - 3, 0xffea8383);
+			btn_tx += logout_iw + logout_gap;
+		}
 		draw_text(dst, f_bold, logout_lbl, btn_tx, baseline, btn_x + btn_w - 3, 0xffea8383);
 		server->logout_btn_x = btn_x;
 
-		/* Right: keybinding hints + UTC clock */
+		/* Right: Pebble keybinding cues + UTC clock */
 		char clock_str[16];
 		format_utc_clock(clock_str, sizeof(clock_str));
 		snprintf(server->last_clock, sizeof(server->last_clock), "%s", clock_str);
 
-		char right_str[160];
-		snprintf(right_str, sizeof(right_str),
-			"Alt+Enter: Terminal  Alt+D: Run  Alt+Q: Close  |  %s", clock_str);
+		const char *hints_str =
+			PEBBLE_TERMINAL " Alt+Enter  "
+			PEBBLE_APP_GRID " Alt+D  "
+			PEBBLE_WIN_CLOSE " Alt+Q  |  ";
+		const char *clk_icon = PEBBLE_CLOCK;
+		int hints_w = measure_text(f_main, hints_str);
+		int clk_iw = measure_text(f_main, clk_icon);
+		int clk_tw = measure_text(f_main, clock_str);
+		int clk_gap = (clk_iw > 0) ? 5 : 0;
+		int clk_total = clk_iw + clk_gap + clk_tw;
 		int right_limit = btn_x - 12;
-		int right_w = measure_text(f_main, right_str);
+		bool show_hints = true;
+		int right_w = hints_w + clk_total;
 		int right_x = right_limit - right_w;
 		if (right_x < badge_x + badge_w + 16) {
 			/* Narrow display fallback: clock only */
-			snprintf(right_str, sizeof(right_str), "%s", clock_str);
-			right_w = measure_text(f_main, right_str);
+			show_hints = false;
+			right_w = clk_total;
 			right_x = right_limit - right_w;
 		}
 		if (right_x > badge_x + badge_w + 8 && right_limit > right_x) {
-			draw_text(dst, f_main, right_str, right_x, baseline, right_limit, 0xffd4bfc1);
+			int rx = right_x;
+			if (show_hints) {
+				draw_text(dst, f_main, hints_str, rx, baseline, right_limit, 0xffd4bfc1);
+				rx += hints_w;
+			}
+			if (clk_iw > 0) {
+				draw_text(dst, f_main, clk_icon, rx, baseline, right_limit, 0xffea8383);
+				rx += clk_iw + clk_gap;
+			}
+			draw_text(dst, f_main, clock_str, rx, baseline, right_limit, 0xfff5eaea);
 		}
 
-		/* Center: active window title */
+		/* Center: active window title with Pebble workspace cue */
 		struct curve_view *fv = focused_view(server);
 		const char *title = fv ? view_title_str(fv) : "Curve Desktop";
 		int left_bound = badge_x + badge_w + 16;
 		int right_bound = (right_x > badge_x + badge_w + 8 ? right_x : btn_x) - 16;
 		if (right_bound > left_bound + 40) {
-			int title_w = measure_text(f_main, title);
+			const char *win_icon = fv ? PEBBLE_WS_ACTIVE : NULL;
+			int win_iw = win_icon ? measure_text(f_main, win_icon) : 0;
+			int win_gap = (win_iw > 0) ? 5 : 0;
+			int title_w = win_iw + win_gap + measure_text(f_main, title);
 			int avail = right_bound - left_bound;
 			int tx = left_bound + (title_w < avail ? (avail - title_w) / 2 : 0);
+			if (win_iw > 0) {
+				draw_text(dst, f_main, win_icon, tx, baseline, right_bound, 0xffea8383);
+				tx += win_iw + win_gap;
+			}
 			draw_text(dst, f_main, title, tx, baseline, right_bound,
 				fv ? 0xfff5eaea : 0xff9a8588);
 		}
@@ -2685,9 +2734,9 @@ int main(int argc, char *argv[]) {
 		if (!font_pat || !*font_pat) {
 			font_pat = "monospace:size=10";
 		}
-		const char *names[2] = { font_pat, "sans-serif:size=10" };
-		server.font = fcft_from_name(2, names, NULL);
-		server.font_bold = fcft_from_name(2, names, "weight=bold");
+		const char *names[3] = { font_pat, "Pebble:size=11", "sans-serif:size=10" };
+		server.font = fcft_from_name(3, names, NULL);
+		server.font_bold = fcft_from_name(3, names, "weight=bold");
 	}
 
 	server.wl_display = wl_display_create();
