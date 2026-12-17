@@ -28,8 +28,11 @@ static inline void curve_shell_socket_path(char *buf, size_t len) {
 	}
 }
 
-/* Non-blocking fire-and-forget notification so any desktop/bar/window click collapses the dock */
-static inline void curve_shell_notify_collapse_dock(void) {
+/* Non-blocking fire-and-forget IPC command to curve-shell daemon if running */
+static inline void curve_shell_notify_cmd(const char *cmd) {
+	if (!cmd || !*cmd) {
+		return;
+	}
 	char path[256];
 	curve_shell_socket_path(path, sizeof(path));
 	struct stat st;
@@ -47,10 +50,20 @@ static inline void curve_shell_notify_collapse_dock(void) {
 	if (plen < sizeof(sa.sun_path)) {
 		memcpy(sa.sun_path, path, plen + 1);
 		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
-			(void)send(fd, "collapse-dock\n", 14, MSG_NOSIGNAL);
+			(void)send(fd, cmd, strlen(cmd), MSG_NOSIGNAL);
 		}
 	}
 	close(fd);
+}
+
+/* Non-blocking fire-and-forget notification so any desktop/bar/window click collapses the dock */
+static inline void curve_shell_notify_collapse_dock(void) {
+	curve_shell_notify_cmd("collapse-dock\n");
+}
+
+/* Non-blocking fire-and-forget notification so workspace switch / WM keybind closes open popovers */
+static inline void curve_shell_notify_hide(void) {
+	curve_shell_notify_cmd("hide\n");
 }
 
 static inline void curve_ipc_socket_path(char *buf, size_t len, bool is_x11) {

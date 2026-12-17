@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * test_curvewm.c - Unit and integration tests for curvewm 0.2.2 shared modules
+ * test_curvewm.c - Unit and integration tests for curvewm 0.2.3 shared modules
  * (ui_draw 4-color semantic palettes & picture wallpapers, sys_telemetry, layout,
- * bar_render 4-color icon rules, ipc_proto, curve-brightness, and curve-power-ctl
- * S3 wakeup sanitizer).
+ * bar_render 4-color icon rules, ipc_proto, xcursor_file Xcur loader,
+ * curve-brightness, and curve-power-ctl S3 wakeup sanitizer).
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -14,6 +14,7 @@
 #include "../src/layout.h"
 #include "../src/sys_telemetry.h"
 #include "../src/ui_draw.h"
+#include "../src/xcursor_file.h"
 
 #include <assert.h>
 #include <math.h>
@@ -835,6 +836,138 @@ static void test_suspend_wakeup_sanitizer(void) {
 	CHECK(system(cmd) == 0);
 }
 
+static void put_le32(uint8_t *dst, uint32_t v) {
+	dst[0] = (uint8_t)(v & 0xffu);
+	dst[1] = (uint8_t)((v >> 8) & 0xffu);
+	dst[2] = (uint8_t)((v >> 16) & 0xffu);
+	dst[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void test_xcursor_parser_and_shell_hide_ipc(void) {
+	/* 1. Built-in 16x16 1-bit pointy arrow invariant: fill bits subset of mask bits */
+	for (int y = 0; y < 16; y++) {
+		CHECK((CURVE_ARROW16_FILL[y] & CURVE_ARROW16_MASK[y]) == CURVE_ARROW16_FILL[y]);
+	}
+	CHECK(CURVE_ARROW16_FILL[1] != 0 && CURVE_ARROW16_MASK[0] != 0);
+	CHECK(curve_xcur_theme_name_safe("Adwaita"));
+	CHECK(!curve_xcur_theme_name_safe("../evil"));
+	CHECK(!curve_xcur_theme_name_safe("foo/bar"));
+
+	/* 2. Synthetic two-entry Xcur binary (subtype 24 -> 2x2, subtype 48 -> 3x3) */
+	uint8_t xcur[256];
+	memset(xcur, 0, sizeof(xcur));
+	uint32_t pos24 = 16 + 2 * 12;
+	uint32_t pos48 = pos24 + 36 + 4 * 4;
+	size_t total_len = (size_t)pos48 + 36u + 9u * 4u;
+	put_le32(xcur + 0,  CURVE_XCUR_MAGIC);
+	put_le32(xcur + 4,  16);
+	put_le32(xcur + 8,  0x00010000u);
+	put_le32(xcur + 12, 2);
+	/* TOC[0]: size 24 */
+	put_le32(xcur + 16, CURVE_XCUR_IMAGE_TYPE);
+	put_le32(xcur + 20, 24);
+	put_le32(xcur + 24, pos24);
+	/* TOC[1]: size 48 */
+	put_le32(xcur + 28, CURVE_XCUR_IMAGE_TYPE);
+	put_le32(xcur + 32, 48);
+	put_le32(xcur + 36, pos48);
+	/* Image 24 (2x2, hot 1,0) */
+	put_le32(xcur + pos24 + 0,  36);
+	put_le32(xcur + pos24 + 4,  CURVE_XCUR_IMAGE_TYPE);
+	put_le32(xcur + pos24 + 8,  24);
+	put_le32(xcur + pos24 + 12, 1);
+	put_le32(xcur + pos24 + 16, 2);
+	put_le32(xcur + pos24 + 20, 2);
+	put_le32(xcur + pos24 + 24, 1);
+	put_le32(xcur + pos24 + 28, 0);
+	put_le32(xcur + pos24 + 32, 50);
+	put_le32(xcur + pos24 + 36, 0xffffffffu);
+	put_le32(xcur + pos24 + 40, 0xff112233u);
+	put_le32(xcur + pos24 + 44, 0x00000000u);
+	put_le32(xcur + pos24 + 48, 0xffea8383u);
+	/* Image 48 (3x3, hot 2,1) */
+	put_le32(xcur + pos48 + 0,  36);
+	put_le32(xcur + pos48 + 4,  CURVE_XCUR_IMAGE_TYPE);
+	put_le32(xcur + pos48 + 8,  48);
+	put_le32(xcur + pos48 + 12, 1);
+	put_le32(xcur + pos48 + 16, 3);
+	put_le32(xcur + pos48 + 20, 3);
+	put_le32(xcur + pos48 + 24, 2);
+	put_le32(xcur + pos48 + 28, 1);
+	put_le32(xcur + pos48 + 32, 50);
+	for (int i = 0; i < 9; i++) {
+		put_le32(xcur + pos48 + 36 + (uint32_t)i * 4u, 0xff445566u);
+	}
+
+	struct curve_xcur_image img = {0};
+	CHECK(curve_xcur_parse_bytes(xcur, total_len, 24, &img));
+	CHECK(img.width == 2 && img.height == 2 && img.xhot == 1 && img.yhot == 0);
+	CHECK(img.pixels[0] == 0xffffffffu && img.pixels[3] == 0xffea8383u);
+	curve_xcur_image_free(&img);
+
+	CHECK(curve_xcur_parse_bytes(xcur, total_len, 44, &img));
+	CHECK(img.width == 3 && img.height == 3 && img.xhot == 2 && img.yhot == 1);
+	CHECK(img.pixels[4] == 0xff445566u);
+	curve_xcur_image_free(&img);
+
+	/* 3. Verify curve_xcur_load_left_ptr via XDG_DATA_HOME & curve_shell_notify_hide IPC */
+	char tmp_tmpl[] = "/tmp/curvewm-xcur-XXXXXX";
+	char *tdir = mkdtemp(tmp_tmpl);
+	CHECK(tdir != NULL);
+
+	char cdir[320], cfile[360];
+	snprintf(cdir, sizeof(cdir), "mkdir -p '%s/icons/TestCur/cursors'", tdir);
+	CHECK(system(cdir) == 0);
+	snprintf(cfile, sizeof(cfile), "%s/icons/TestCur/cursors/left_ptr", tdir);
+	FILE *cf = fopen(cfile, "wb");
+	CHECK(cf != NULL);
+	CHECK(fwrite(xcur, 1, total_len, cf) == total_len);
+	fclose(cf);
+
+	setenv("XDG_DATA_HOME", tdir, 1);
+	setenv("XCURSOR_THEME", "TestCur", 1);
+	setenv("XCURSOR_SIZE", "24", 1);
+	CHECK(curve_xcur_load_left_ptr(&img));
+	CHECK(img.width == 2 && img.pixels[1] == 0xff112233u);
+	curve_xcur_image_free(&img);
+	unsetenv("XDG_DATA_HOME");
+	unsetenv("XCURSOR_THEME");
+	unsetenv("XCURSOR_SIZE");
+
+	/* Mock curve-shell UNIX socket receiving hide\n */
+	char old_xdg[256] = {0};
+	const char *ex = getenv("XDG_RUNTIME_DIR");
+	if (ex) snprintf(old_xdg, sizeof(old_xdg), "%s", ex);
+	setenv("XDG_RUNTIME_DIR", tdir, 1);
+
+	char spath[256];
+	curve_shell_socket_path(spath, sizeof(spath));
+	int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	CHECK(lfd >= 0);
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", spath);
+	CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	CHECK(listen(lfd, 4) == 0);
+
+	curve_shell_notify_hide();
+	int afd = accept(lfd, NULL, NULL);
+	CHECK(afd >= 0);
+	char rbuf[32] = {0};
+	ssize_t rn = read(afd, rbuf, sizeof(rbuf) - 1);
+	CHECK(rn == 5 && strcmp(rbuf, "hide\n") == 0);
+	close(afd);
+	close(lfd);
+	unlink(spath);
+
+	if (old_xdg[0]) setenv("XDG_RUNTIME_DIR", old_xdg, 1);
+	else unsetenv("XDG_RUNTIME_DIR");
+
+	snprintf(cdir, sizeof(cdir), "rm -rf '%s'", tdir);
+	CHECK(system(cdir) == 0);
+}
+
 int main(int argc, char *argv[]) {
 	const char *proof_dir = NULL;
 	if (argc >= 3 && strcmp(argv[1], "--dump-proof") == 0) {
@@ -847,6 +980,7 @@ int main(int argc, char *argv[]) {
 	test_ipc_formatting();
 	test_brightness_and_power_helpers();
 	test_suspend_wakeup_sanitizer();
+	test_xcursor_parser_and_shell_hide_ipc();
 	printf("test_curvewm: %d assertions passed\n", g_pass);
 	return 0;
 }

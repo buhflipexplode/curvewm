@@ -8,7 +8,7 @@ WAYLAND_SCANNER ?= wayland-scanner
 CC ?= cc
 
 WL_PKGS = wlroots-0.18 wayland-server xkbcommon pixman-1 fcft libdrm libpng
-X11_PKGS = xcb xcb-randr xcb-keysyms xkbcommon pixman-1 fcft libpng
+X11_PKGS = xcb xcb-randr xcb-render xcb-keysyms xkbcommon pixman-1 fcft libpng
 TEST_PKGS = pixman-1 fcft libpng
 LAYER_SHELL_XML = protocols/wlr-layer-shell-unstable-v1.xml
 OUTPUT_POWER_XML = protocols/wlr-output-power-management-unstable-v1.xml
@@ -18,7 +18,7 @@ WARNFLAGS = -Wall -Wextra -Wno-unused-parameter
 BASE_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 -I. -Isrc $(WARNFLAGS) $(CFLAGS)
 
 SHARED_SRCS = src/ui_draw.c src/sys_telemetry.c src/layout.c src/bar_render.c
-SHARED_HDRS = src/ui_draw.h src/sys_telemetry.h src/layout.h src/bar_render.h src/ipc_proto.h src/stb_image.h
+SHARED_HDRS = src/ui_draw.h src/sys_telemetry.h src/layout.h src/bar_render.h src/ipc_proto.h src/stb_image.h src/xcursor_file.h
 
 TARGETS ?= curvewm curvewm-x11 curvewm-ctl curve-brightness curve-power-ctl yserver-wrap curve-dpms
 GEN_HEADERS = xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
@@ -53,7 +53,7 @@ curve-dpms: src/curve-dpms.c wlr-output-power-management-unstable-v1-client-prot
 		-o $@ src/curve-dpms.c wlr-output-power-management-unstable-v1-protocol.c \
 		$(LDFLAGS) $$($(PKG_CONFIG) --libs wayland-client)
 
-curvewm-x11: src/curvewm-x11.c $(SHARED_SRCS) $(SHARED_HDRS)
+curvewm-x11: src/curvewm-x11.c src/x11_cursor.h $(SHARED_SRCS) $(SHARED_HDRS)
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags $(X11_PKGS)) \
 		-o $@ src/curvewm-x11.c $(SHARED_SRCS) $(LDFLAGS) $$($(PKG_CONFIG) --libs $(X11_PKGS)) -lm
 

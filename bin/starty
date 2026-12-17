@@ -44,6 +44,8 @@ fi
 
 : "${XDG_SESSION_TYPE:=x11}"
 : "${XDG_CURRENT_DESKTOP:=curvewm-x11}"
+: "${XCURSOR_THEME:=Adwaita}"
+: "${XCURSOR_SIZE:=24}"
 case "${TERMINAL:-}" in
 ''|foot|footclient) TERMINAL=st ;;
 esac
@@ -51,7 +53,7 @@ case "${MENU:-}" in
 ''|fuzzel|wofi|tofi|bemenu-wayland) MENU=dmenu_run ;;
 esac
 : "${YSERVER_ALLOW_SOFTWARE_VULKAN:=1}"
-export XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU YSERVER_ALLOW_SOFTWARE_VULKAN
+export XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XCURSOR_THEME XCURSOR_SIZE TERMINAL MENU YSERVER_ALLOW_SOFTWARE_VULKAN
 
 command -v yserver >/dev/null 2>&1 || {
 	echo "starty: yserver not found in PATH" >&2

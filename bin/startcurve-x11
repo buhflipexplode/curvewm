@@ -40,13 +40,15 @@ export XDG_RUNTIME_DIR
 
 : "${XDG_SESSION_TYPE:=x11}"
 : "${XDG_CURRENT_DESKTOP:=curvewm-x11}"
+: "${XCURSOR_THEME:=Adwaita}"
+: "${XCURSOR_SIZE:=24}"
 case "${TERMINAL:-}" in
 ''|foot|footclient) TERMINAL=st ;;
 esac
 case "${MENU:-}" in
 ''|fuzzel|wofi|tofi|bemenu-wayland) MENU=dmenu_run ;;
 esac
-export XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU
+export XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XCURSOR_THEME XCURSOR_SIZE TERMINAL MENU
 
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_STARTCURVE_X11_DBUS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
 	_STARTCURVE_X11_DBUS=1
@@ -55,20 +57,97 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_STARTCURVE_X11_DBUS:-}" ] 
 fi
 
 if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-update-activation-environment >/dev/null 2>&1; then
-	dbus-update-activation-environment DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE >/dev/null 2>&1 || :
+	dbus-update-activation-environment DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE >/dev/null 2>&1 || :
 fi
 
+user_sv_dir="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/service"
 runsvdir_pid=
+_cleanup_done=0
+
+collect_session_pids() {
+	for _p in /proc/[0-9]*; do
+		[ -r "$_p/comm" ] || continue
+		_pid=${_p#/proc/}
+		[ "$_pid" != "$$" ] && [ "$_pid" != "${PPID:-0}" ] || continue
+		_owner=$(stat -c %u "$_p" 2>/dev/null || echo "")
+		[ "$_owner" = "$uid" ] || continue
+		read -r _comm <"$_p/comm" 2>/dev/null || continue
+		case "$_comm" in
+		curve-shell|xdg-desktop-por*|xdg-document-po*|xdg-permission-*|mako|swayidle|dmenu|wireplumber|pipewire-pulse|pipewire|runsvdir-user)
+			printf '%s\n' "$_pid"
+			;;
+		runsvdir|runsv)
+			if [ -r "$_p/cmdline" ] && tr '\0' ' ' <"$_p/cmdline" 2>/dev/null | grep -Fq "$user_sv_dir"; then
+				printf '%s:%s\n' "$_comm" "$_pid"
+			fi
+			;;
+		esac
+	done
+}
+
 cleanup() {
+	[ "$_cleanup_done" -eq 0 ] || return 0
+	_cleanup_done=1
+	trap - EXIT INT TERM HUP
+
 	if command -v curve-shell >/dev/null 2>&1; then
 		curve-shell --quit >/dev/null 2>&1 || :
 	fi
+
+	for _item in $(collect_session_pids); do
+		case "$_item" in
+		runsvdir:*)
+			kill -HUP "${_item#runsvdir:}" 2>/dev/null || :
+			;;
+		esac
+	done
+
 	if [ -n "$runsvdir_pid" ] && kill -0 "$runsvdir_pid" 2>/dev/null; then
 		kill -TERM "$runsvdir_pid" 2>/dev/null || :
+	fi
+
+	_pids=""
+	for _item in $(collect_session_pids); do
+		_tpid=${_item#*:}
+		kill -TERM "$_tpid" 2>/dev/null || :
+		_pids="$_pids $_tpid"
+	done
+
+	if [ -n "$_pids" ]; then
+		_step=0
+		while [ "$_step" -lt 10 ]; do
+			_alive=0
+			for _tpid in $_pids; do
+				if [ -d "/proc/$_tpid" ] && kill -0 "$_tpid" 2>/dev/null; then
+					_alive=1
+					break
+				fi
+			done
+			[ "$_alive" -eq 1 ] || break
+			sleep 0.1
+			_step=$((_step + 1))
+		done
+
+		_killed_hard=0
+		for _item in $(collect_session_pids); do
+			_tpid=${_item#*:}
+			if kill -KILL "$_tpid" 2>/dev/null; then
+				_killed_hard=1
+			fi
+		done
+		if [ "$_killed_hard" -eq 1 ]; then
+			sleep 0.05
+		fi
+	fi
+
+	if [ -n "$runsvdir_pid" ]; then
 		wait "$runsvdir_pid" 2>/dev/null || :
 	fi
+	rm -f "$XDG_RUNTIME_DIR/curvewm-x11.sock" \
+		"$XDG_RUNTIME_DIR/curve-shell.sock" \
+		"$XDG_RUNTIME_DIR/runsvdir/runsvdir.pid" 2>/dev/null || :
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT INT TERM HUP
 
 if command -v runsvdir-user >/dev/null 2>&1; then
 	runsvdir-user >/dev/null 2>&1 &

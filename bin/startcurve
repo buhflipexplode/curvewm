@@ -42,10 +42,15 @@ export XDG_RUNTIME_DIR
 : "${XDG_CURRENT_DESKTOP:=curvewm}"
 : "${TERMINAL:=foot}"
 : "${MENU:=fuzzel}"
+: "${XCURSOR_THEME:=Adwaita}"
+: "${XCURSOR_SIZE:=24}"
+if [ -d /sys/module/nvidia_drm ] && [ "${WLR_NO_HARDWARE_CURSORS:-}" != "0" ]; then
+	WLR_NO_HARDWARE_CURSORS=1
+fi
 : "${WLR_NO_HARDWARE_CURSORS:=1}"
 : "${WLR_RENDERER_ALLOW_SOFTWARE:=1}"
 export LIBSEAT_BACKEND XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TERMINAL MENU \
-	WLR_NO_HARDWARE_CURSORS WLR_RENDERER_ALLOW_SOFTWARE
+	XCURSOR_THEME XCURSOR_SIZE WLR_NO_HARDWARE_CURSORS WLR_RENDERER_ALLOW_SOFTWARE
 
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_STARTCURVE_DBUS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
 	_STARTCURVE_DBUS=1
@@ -53,28 +58,111 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_STARTCURVE_DBUS:-}" ] && c
 	exec dbus-run-session -- "$0" "$@"
 fi
 
+user_sv_dir="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/service"
 runsvdir_pid=
+_cleanup_done=0
+
+collect_session_pids() {
+	for _p in /proc/[0-9]*; do
+		[ -r "$_p/comm" ] || continue
+		_pid=${_p#/proc/}
+		[ "$_pid" != "$$" ] && [ "$_pid" != "${PPID:-0}" ] || continue
+		_owner=$(stat -c %u "$_p" 2>/dev/null || echo "")
+		[ "$_owner" = "$uid" ] || continue
+		read -r _comm <"$_p/comm" 2>/dev/null || continue
+		case "$_comm" in
+		curve-shell|xdg-desktop-por*|xdg-document-po*|xdg-permission-*|Xwayland|mako|swayidle|fuzzel|wireplumber|pipewire-pulse|pipewire|runsvdir-user)
+			printf '%s\n' "$_pid"
+			;;
+		runsvdir|runsv)
+			if [ -r "$_p/cmdline" ] && tr '\0' ' ' <"$_p/cmdline" 2>/dev/null | grep -Fq "$user_sv_dir"; then
+				printf '%s:%s\n' "$_comm" "$_pid"
+			fi
+			;;
+		esac
+	done
+}
+
 cleanup() {
+	[ "$_cleanup_done" -eq 0 ] || return 0
+	_cleanup_done=1
+	trap - EXIT INT TERM HUP
+
 	if command -v curve-shell >/dev/null 2>&1; then
 		curve-shell --quit >/dev/null 2>&1 || :
 	fi
+
+	# Signal user runsvdir with SIGHUP first so it stops all runsv supervisors in parallel
+	for _item in $(collect_session_pids); do
+		case "$_item" in
+		runsvdir:*)
+			kill -HUP "${_item#runsvdir:}" 2>/dev/null || :
+			;;
+		esac
+	done
+
 	if [ -n "$runsvdir_pid" ] && kill -0 "$runsvdir_pid" 2>/dev/null; then
 		kill -TERM "$runsvdir_pid" 2>/dev/null || :
+	fi
+
+	_pids=""
+	for _item in $(collect_session_pids); do
+		_tpid=${_item#*:}
+		kill -TERM "$_tpid" 2>/dev/null || :
+		_pids="$_pids $_tpid"
+	done
+
+	if [ -n "$_pids" ]; then
+		_step=0
+		while [ "$_step" -lt 10 ]; do
+			_alive=0
+			for _tpid in $_pids; do
+				if [ -d "/proc/$_tpid" ] && kill -0 "$_tpid" 2>/dev/null; then
+					_alive=1
+					break
+				fi
+			done
+			[ "$_alive" -eq 1 ] || break
+			sleep 0.1
+			_step=$((_step + 1))
+		done
+
+		_killed_hard=0
+		for _item in $(collect_session_pids); do
+			_tpid=${_item#*:}
+			if kill -KILL "$_tpid" 2>/dev/null; then
+				_killed_hard=1
+			fi
+		done
+		if [ "$_killed_hard" -eq 1 ]; then
+			sleep 0.05
+		fi
+	fi
+
+	if [ -n "$runsvdir_pid" ]; then
 		wait "$runsvdir_pid" 2>/dev/null || :
 	fi
+	rm -f "$XDG_RUNTIME_DIR/curvewm.sock" \
+		"$XDG_RUNTIME_DIR/curve-shell.sock" \
+		"$XDG_RUNTIME_DIR/runsvdir/runsvdir.pid" 2>/dev/null || :
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT INT TERM HUP
 
 if command -v runsvdir-user >/dev/null 2>&1; then
 	runsvdir-user >/dev/null 2>&1 &
 	runsvdir_pid=$!
 fi
 
-autostart=""
+# Synchronize WAYLAND_DISPLAY + XDG_CURRENT_DESKTOP into D-Bus activation env
+# and bounce any pre-existing xdg-desktop-portal* lacking WAYLAND_DISPLAY so
+# OBS PipeWire ScreenCast always reaches xdg-desktop-portal-wlr cleanly.
+portal_sync='if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-update-activation-environment >/dev/null 2>&1; then dbus-update-activation-environment WAYLAND_DISPLAY ${DISPLAY:+DISPLAY} XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE >/dev/null 2>&1 || :; fi; for _pp in /proc/[0-9]*; do [ -r "$_pp/comm" ] || continue; read -r _pc <"$_pp/comm" 2>/dev/null || continue; case "$_pc" in xdg-desktop-por*) [ "$(stat -c %u "$_pp" 2>/dev/null || echo "")" = "'"$uid"'" ] || continue; if ! tr "\0" "\n" <"$_pp/environ" 2>/dev/null | grep -Fqx "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}"; then kill -TERM "${_pp#/proc/}" 2>/dev/null || :; fi ;; esac; done; '
+
+autostart="$portal_sync"
 if command -v curve-theme >/dev/null 2>&1; then
 	autostart="${autostart}curve-theme apply >/dev/null 2>&1 || :; "
 fi
-if command -v mako >/dev/null 2>&1; then
+if command -v mako >/dev/null 2>&1 && [ ! -e "$user_sv_dir/mako" ]; then
 	autostart="${autostart}mako >/dev/null 2>&1 & "
 fi
 if command -v curve-shell >/dev/null 2>&1; then

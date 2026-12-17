@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * curvewm - Wayland desktop compositor and hybrid tiling/floating window manager
- * for Curve Linux (0.2.2).
+ * for Curve Linux (0.2.3).
  *
  * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, stb_image,
  * and libxkbcommon.
@@ -49,7 +49,9 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_export_dmabuf_v1.h>
 #include <wlr/types/wlr_gamma_control_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_input_device.h>
@@ -60,11 +62,14 @@
 #include <wlr/types/wlr_output_management_v1.h>
 #include <wlr/types/wlr_output_power_management_v1.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_session_lock_v1.h>
+#include <wlr/types/wlr_single_pixel_buffer_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
@@ -253,6 +258,7 @@ struct curve_output {
 	bool bar_hidden_by_fullscreen;
 	bool gamma_dirty;
 	bool force_full_damage;
+	bool sw_cursor_locked;
 
 	struct wl_listener frame;
 	struct wl_listener request_state;
@@ -401,7 +407,9 @@ static void toggle_maximize(struct curve_view *view);
 static void set_fullscreen(struct curve_view *view, bool fs);
 static void set_minimized(struct curve_view *view, bool min);
 static void process_cursor_motion(struct curve_server *server, uint32_t time_msec);
+static void reload_and_restore_cursor(struct curve_server *server);
 static void wake_all_outputs(struct curve_server *server, bool schedule_retries);
+static void dismiss_shell_overlays(struct curve_server *server);
 
 /* ---------- Custom Pixman-backed wlr_buffer ---------- */
 
@@ -1257,10 +1265,24 @@ static void promote_focused_to_master(struct curve_server *server) {
 	arrange_workspace(server);
 }
 
+static void dismiss_shell_overlays(struct curve_server *server) {
+	curve_shell_notify_hide();
+	if (server && server->focused_layer) {
+		const char *ns = server->focused_layer->namespace;
+		if (ns && strncmp(ns, "curve-shell", 11) == 0) {
+			server->focused_layer = NULL;
+		}
+	}
+}
+
 static void switch_workspace(struct curve_server *server, int ws) {
 	if (ws < 1) ws = 1;
 	if (ws > CURVE_NUM_WORKSPACES) ws = CURVE_NUM_WORKSPACES;
-	if (ws == server->current_ws) return;
+	dismiss_shell_overlays(server);
+	if (ws == server->current_ws) {
+		focus_topmost_view(server);
+		return;
+	}
 
 	server->current_ws = ws;
 	if (ws < server->ws_scroll) server->ws_scroll = ws;
@@ -1275,8 +1297,12 @@ static void switch_workspace(struct curve_server *server, int ws) {
 static void move_focused_to_workspace(struct curve_server *server, int ws) {
 	if (ws < 1) ws = 1;
 	if (ws > CURVE_NUM_WORKSPACES) ws = CURVE_NUM_WORKSPACES;
+	dismiss_shell_overlays(server);
 	struct curve_view *fv = focused_view(server);
-	if (!fv || fv->workspace == ws) return;
+	if (!fv || fv->workspace == ws) {
+		focus_topmost_view(server);
+		return;
+	}
 
 	fv->workspace = ws;
 	fv->focused = false;
@@ -1974,27 +2000,33 @@ static bool handle_alt_keybinding(struct curve_server *server, uint32_t mods,
 
 	if (shift) {
 		if (sym == XKB_KEY_E || sym == XKB_KEY_e) {
+			dismiss_shell_overlays(server);
 			wl_display_terminate(server->wl_display);
 			return true;
 		}
 		if (sym == XKB_KEY_L || sym == XKB_KEY_l) {
+			dismiss_shell_overlays(server);
 			spawn_hotkey("lock");
 			return true;
 		}
 		if (sym == XKB_KEY_F || sym == XKB_KEY_f) {
+			dismiss_shell_overlays(server);
 			struct curve_view *fv = focused_view(server);
 			if (fv) set_fullscreen(fv, !fv->fullscreen);
 			return true;
 		}
 		if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+			dismiss_shell_overlays(server);
 			promote_focused_to_master(server);
 			return true;
 		}
 		if (sym == XKB_KEY_comma || sym == XKB_KEY_less) {
+			dismiss_shell_overlays(server);
 			focus_output_cycle(server, -1, true);
 			return true;
 		}
 		if (sym == XKB_KEY_period || sym == XKB_KEY_greater) {
+			dismiss_shell_overlays(server);
 			focus_output_cycle(server, +1, true);
 			return true;
 		}
@@ -2004,6 +2036,7 @@ static bool handle_alt_keybinding(struct curve_server *server, uint32_t mods,
 	switch (sym) {
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter: {
+		dismiss_shell_overlays(server);
 		const char *term = getenv("TERMINAL");
 		spawn_command((term && *term) ? term : "foot");
 		return true;
@@ -2011,6 +2044,7 @@ static bool handle_alt_keybinding(struct curve_server *server, uint32_t mods,
 	case XKB_KEY_space:
 	case XKB_KEY_d:
 	case XKB_KEY_D:
+		dismiss_shell_overlays(server);
 		spawn_palette();
 		return true;
 	case XKB_KEY_m:
@@ -2023,48 +2057,58 @@ static bool handle_alt_keybinding(struct curve_server *server, uint32_t mods,
 		return true;
 	case XKB_KEY_t:
 	case XKB_KEY_T:
+		dismiss_shell_overlays(server);
 		set_layout_mode(server, curve_layout_next(server->layout_mode));
 		return true;
 	case XKB_KEY_h:
 	case XKB_KEY_H:
+		dismiss_shell_overlays(server);
 		server->master_ratio -= 0.05f;
 		if (server->master_ratio < CURVE_MASTER_MIN) server->master_ratio = CURVE_MASTER_MIN;
 		arrange_workspace(server);
 		return true;
 	case XKB_KEY_l:
 	case XKB_KEY_L:
+		dismiss_shell_overlays(server);
 		server->master_ratio += 0.05f;
 		if (server->master_ratio > CURVE_MASTER_MAX) server->master_ratio = CURVE_MASTER_MAX;
 		arrange_workspace(server);
 		return true;
 	case XKB_KEY_j:
 	case XKB_KEY_J:
+		dismiss_shell_overlays(server);
 		focus_cycle_tile(server, +1);
 		return true;
 	case XKB_KEY_k:
 	case XKB_KEY_K:
+		dismiss_shell_overlays(server);
 		focus_cycle_tile(server, -1);
 		return true;
 	case XKB_KEY_comma:
+		dismiss_shell_overlays(server);
 		focus_output_cycle(server, -1, false);
 		return true;
 	case XKB_KEY_period:
+		dismiss_shell_overlays(server);
 		focus_output_cycle(server, +1, false);
 		return true;
 	case XKB_KEY_q:
 	case XKB_KEY_Q: {
+		dismiss_shell_overlays(server);
 		struct curve_view *fv = focused_view(server);
 		if (fv) view_close(fv);
 		return true;
 	}
 	case XKB_KEY_f:
 	case XKB_KEY_F: {
+		dismiss_shell_overlays(server);
 		struct curve_view *fv = focused_view(server);
 		if (fv) toggle_maximize(fv);
 		return true;
 	}
 	case XKB_KEY_Tab:
 	case XKB_KEY_ISO_Left_Tab:
+		dismiss_shell_overlays(server);
 		focus_cycle_tile(server, +1);
 		return true;
 	default:
@@ -2138,6 +2182,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 					!(mods & (WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT | WLR_MODIFIER_LOGO))) {
 				for (int i = 0; i < nsyms; i++) {
 					if (syms[i] == XKB_KEY_k || syms[i] == XKB_KEY_K) {
+						dismiss_shell_overlays(server);
 						spawn_palette();
 						handled = true;
 						break;
@@ -2415,7 +2460,7 @@ static void process_cursor_motion(struct curve_server *server, uint32_t time_mse
 		struct wlr_surface *lsurf = scene_tree_surface_at(
 			server->layer_lock, server->cursor->x, server->cursor->y, &sx, &sy);
 		if (!lsurf) {
-			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
 			wlr_seat_pointer_clear_focus(server->seat);
 			return;
 		}
@@ -2465,7 +2510,7 @@ static void process_cursor_motion(struct curve_server *server, uint32_t time_mse
 
 	/* Built-in 38px top bar takes pointer over windows below it */
 	if (!surface && builtin_bar_at(server, server->cursor->x, server->cursor->y, NULL, NULL)) {
-		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
 		wlr_seat_pointer_clear_focus(server->seat);
 		return;
 	}
@@ -2480,7 +2525,7 @@ static void process_cursor_motion(struct curve_server *server, uint32_t time_mse
 	}
 
 	if (!surface) {
-		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
 		wlr_seat_pointer_clear_focus(server->seat);
 		return;
 	}
@@ -2537,21 +2582,26 @@ static void handle_bar_click(struct curve_server *server,
 		spawn_shell_view("--calendar");
 		break;
 	case BAR_HIT_MEDIA_PREV:
+		dismiss_shell_overlays(server);
 		spawn_hotkey("media-prev");
 		break;
 	case BAR_HIT_MEDIA_TOGGLE:
+		dismiss_shell_overlays(server);
 		spawn_hotkey("media-play-pause");
 		break;
 	case BAR_HIT_MEDIA_NEXT:
+		dismiss_shell_overlays(server);
 		spawn_hotkey("media-next");
 		break;
 	case BAR_HIT_TELEMETRY:
+		dismiss_shell_overlays(server);
 		spawn_command("if command -v btop >/dev/null 2>&1; then foot -e btop; else foot -e htop; fi");
 		break;
 	case BAR_HIT_QUICK_SETTINGS:
 		spawn_shell_view("--quick-settings");
 		break;
 	case BAR_HIT_LAYOUT:
+		dismiss_shell_overlays(server);
 		set_layout_mode(server, curve_layout_next(server->layout_mode));
 		break;
 	default:
@@ -2779,6 +2829,12 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	wlr_scene_node_set_enabled(&view->frame_tree->node, false);
 	arrange_workspace(server);
 	focus_topmost_view(server);
+	if (server->seat && (!server->seat->pointer_state.focused_surface ||
+			server->seat->pointer_state.focused_surface == view_surface(view))) {
+		wlr_seat_pointer_clear_focus(server->seat);
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
+	}
+	process_cursor_motion(server, 0);
 }
 
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
@@ -3108,6 +3164,11 @@ static void layer_surface_unmap(struct wl_listener *listener, void *data) {
 		focus_topmost_view(server);
 	}
 	arrange_layer_surfaces(server, ls->layer_surface->output);
+	if (server->seat && (!server->seat->pointer_state.focused_surface ||
+			server->seat->pointer_state.focused_surface == ls->layer_surface->surface)) {
+		wlr_seat_pointer_clear_focus(server->seat);
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
+	}
 	process_cursor_motion(server, 0);
 }
 
@@ -3371,6 +3432,12 @@ static void xwayland_view_unmap(struct wl_listener *listener, void *data) {
 	wlr_scene_node_set_enabled(&view->frame_tree->node, false);
 	arrange_workspace(server);
 	focus_topmost_view(server);
+	if (server->seat && (!server->seat->pointer_state.focused_surface ||
+			server->seat->pointer_state.focused_surface == view_surface(view))) {
+		wlr_seat_pointer_clear_focus(server->seat);
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
+	}
+	process_cursor_motion(server, 0);
 }
 
 static void xwayland_view_commit(struct wl_listener *listener, void *data) {
@@ -3626,12 +3693,20 @@ static void server_xwayland_ready(struct wl_listener *listener, void *data) {
 		setenv("DISPLAY", server->xwayland->display_name, 1);
 	}
 	struct wlr_xcursor *xcursor =
-		wlr_xcursor_manager_get_xcursor(server->cursor_mgr, "default", 1);
+		wlr_xcursor_manager_get_xcursor(server->cursor_mgr, "left_ptr", 1);
+	if (!xcursor) {
+		xcursor = wlr_xcursor_manager_get_xcursor(server->cursor_mgr, "default", 1);
+	}
 	if (xcursor && xcursor->image_count > 0 && xcursor->images[0]) {
 		struct wlr_xcursor_image *img = xcursor->images[0];
 		wlr_xwayland_set_cursor(server->xwayland, img->buffer,
 			img->width * 4, img->width, img->height,
 			(int32_t)img->hotspot_x, (int32_t)img->hotspot_y);
+	}
+	if (getenv("DBUS_SESSION_BUS_ADDRESS") &&
+			access("/usr/bin/dbus-update-activation-environment", X_OK) == 0 &&
+			getenv("DISPLAY")) {
+		spawn_command("dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE");
 	}
 	wlr_log(WLR_INFO, "XWayland ready on DISPLAY=%s",
 		server->xwayland->display_name ? server->xwayland->display_name : "(none)");
@@ -3799,7 +3874,41 @@ static void damage_entire_output(struct curve_output *output) {
 	wlr_scene_node_set_enabled(&output->wake_flash_rect->node, false);
 }
 
+static void reload_and_restore_cursor(struct curve_server *server) {
+	if (!server || !server->cursor || !server->cursor_mgr) return;
+
+	/* Drop any invalidated VRAM cursor BO / stale client cursor surface, reload
+	 * scaled Xcursor theme frames, and re-apply left_ptr across all outputs. */
+	wlr_cursor_unset_image(server->cursor);
+	wlr_xcursor_manager_load(server->cursor_mgr, 1.0f);
+
+	const char *no_hw = getenv("WLR_NO_HARDWARE_CURSORS");
+	bool lock_sw = (no_hw && strcmp(no_hw, "1") == 0);
+
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (!out->wlr_output) continue;
+		if (lock_sw && !out->sw_cursor_locked) {
+			wlr_output_lock_software_cursors(out->wlr_output, true);
+			out->sw_cursor_locked = true;
+		}
+		float sc = out->wlr_output->scale > 0.0f ? out->wlr_output->scale : 1.0f;
+		wlr_xcursor_manager_load(server->cursor_mgr, sc);
+	}
+
+	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
+	wlr_cursor_warp_closest(server->cursor, NULL, server->cursor->x, server->cursor->y);
+	wlr_cursor_move(server->cursor, NULL, 0, 0);
+
+	if (server->seat) {
+		wlr_seat_pointer_clear_focus(server->seat);
+	}
+	process_cursor_motion(server, 0);
+}
+
 static void wake_all_outputs(struct curve_server *server, bool schedule_retries) {
+	reload_and_restore_cursor(server);
+
 	struct curve_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
 		struct wlr_output *wo = out->wlr_output;
@@ -4067,7 +4176,8 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	}
 
 	const char *no_hw = getenv("WLR_NO_HARDWARE_CURSORS");
-	if (no_hw && strcmp(no_hw, "1") == 0) {
+	bool lock_sw = (no_hw && strcmp(no_hw, "1") == 0);
+	if (lock_sw) {
 		wlr_output_lock_software_cursors(wlr_output, true);
 	}
 
@@ -4086,6 +4196,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	output->wlr_output = wlr_output;
 	output->server = server;
 	output->gamma_dirty = true;
+	output->sw_cursor_locked = lock_sw;
 
 	output->frame.notify = output_frame;
 	wl_signal_add(&wlr_output->events.frame, &output->frame);
@@ -4114,7 +4225,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 		get_output_layout_box(server, wlr_output, &box);
 		wlr_cursor_warp_closest(server->cursor, NULL,
 			box.x + box.width / 2.0, box.y + box.height / 2.0);
-		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
 	}
 }
 
@@ -4127,11 +4238,25 @@ static int handle_term_signal(int sig, void *data) {
 	return 0;
 }
 
+static void sync_dbus_activation_env(void) {
+	if (!getenv("DBUS_SESSION_BUS_ADDRESS")) {
+		return;
+	}
+	if (access("/usr/bin/dbus-update-activation-environment", X_OK) == 0) {
+		if (getenv("DISPLAY")) {
+			spawn_command("dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE");
+		} else {
+			spawn_command("dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE");
+		}
+	}
+}
+
 static void launch_pending_startup(struct curve_server *server) {
 	if (server->yserver_timer) {
 		wl_event_source_remove(server->yserver_timer);
 		server->yserver_timer = NULL;
 	}
+	sync_dbus_activation_env();
 	if (server->pending_startup_cmd) {
 		const char *cmd = server->pending_startup_cmd;
 		server->pending_startup_cmd = NULL;
@@ -4248,6 +4373,20 @@ int main(int argc, char *argv[]) {
 	}
 
 	signal(SIGPIPE, SIG_IGN);
+	setenv("XCURSOR_THEME", "Adwaita", 0);
+	setenv("XCURSOR_SIZE", "24", 0);
+	setenv("XDG_CURRENT_DESKTOP", "curvewm", 0);
+	setenv("XDG_SESSION_TYPE", "wayland", 0);
+
+	/* On NVIDIA KMS (nvidia_drm), hardware cursor planes lose VRAM BO state across
+	 * S3 suspend/resume; default WLR_NO_HARDWARE_CURSORS=1 before backend init
+	 * unless explicitly set to 0 by the user. */
+	if (access("/sys/module/nvidia_drm", F_OK) == 0) {
+		const char *no_hw_env = getenv("WLR_NO_HARDWARE_CURSORS");
+		if (!no_hw_env || strcmp(no_hw_env, "0") != 0) {
+			setenv("WLR_NO_HARDWARE_CURSORS", "1", 1);
+		}
+	}
 
 	struct curve_server server = {0};
 	server.current_ws = 1;
@@ -4309,7 +4448,12 @@ int main(int argc, char *argv[]) {
 	server.compositor = wlr_compositor_create(server.wl_display, 5, server.renderer);
 	wlr_subcompositor_create(server.wl_display);
 	wlr_data_device_manager_create(server.wl_display);
+	wlr_data_control_manager_v1_create(server.wl_display);
+	wlr_primary_selection_v1_device_manager_create(server.wl_display);
+	wlr_viewporter_create(server.wl_display);
+	wlr_single_pixel_buffer_manager_v1_create(server.wl_display);
 	wlr_screencopy_manager_v1_create(server.wl_display);
+	wlr_export_dmabuf_manager_v1_create(server.wl_display);
 
 	server.output_layout = wlr_output_layout_create(server.wl_display);
 	wlr_xdg_output_manager_v1_create(server.wl_display, server.output_layout);
@@ -4381,7 +4525,14 @@ int main(int argc, char *argv[]) {
 	/* Cursor & seat */
 	server.cursor = wlr_cursor_create();
 	wlr_cursor_attach_output_layout(server.cursor, server.output_layout);
-	server.cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
+	{
+		const char *xcur_theme = getenv("XCURSOR_THEME");
+		const char *xcur_sz_s = getenv("XCURSOR_SIZE");
+		int xcur_sz = (xcur_sz_s && *xcur_sz_s) ? atoi(xcur_sz_s) : 24;
+		if (xcur_sz < 12 || xcur_sz > 128) xcur_sz = 24;
+		server.cursor_mgr = wlr_xcursor_manager_create(
+			(xcur_theme && *xcur_theme) ? xcur_theme : NULL, (uint32_t)xcur_sz);
+	}
 	wlr_xcursor_manager_load(server.cursor_mgr, 1);
 
 	server.cursor_mode = CURVE_CURSOR_PASSTHROUGH;
@@ -4465,20 +4616,13 @@ int main(int argc, char *argv[]) {
 	if (enable_yserver && start_yserver_rootless(&server)) {
 		server.pending_startup_cmd = startup_cmd;
 	} else {
-		if (getenv("DBUS_SESSION_BUS_ADDRESS") &&
-				access("/usr/bin/dbus-update-activation-environment", X_OK) == 0) {
-			if (getenv("DISPLAY")) {
-				spawn_command("dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE");
-			} else {
-				spawn_command("dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE");
-			}
-		}
+		sync_dbus_activation_env();
 		if (startup_cmd) {
 			spawn_command(startup_cmd);
 		}
 	}
 
-	wlr_log(WLR_INFO, "curvewm 0.2.2 running on WAYLAND_DISPLAY=%s (ipc=%s)",
+	wlr_log(WLR_INFO, "curvewm 0.2.3 running on WAYLAND_DISPLAY=%s (ipc=%s)",
 		socket, server.ipc_sock_path);
 	wl_display_run(server.wl_display);
 	server.shutting_down = true;

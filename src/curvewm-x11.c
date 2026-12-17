@@ -17,6 +17,7 @@
 #include "layout.h"
 #include "sys_telemetry.h"
 #include "ui_draw.h"
+#include "x11_cursor.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -87,6 +88,7 @@ struct x11_wm {
 	xcb_screen_t *screen;
 	xcb_key_symbols_t *keysyms;
 	xcb_window_t root;
+	xcb_cursor_t cursor;
 	xcb_gcontext_t bar_gc;
 	xcb_pixmap_t bg_pixmap;
 	uint16_t screen_w;
@@ -363,6 +365,7 @@ static void ensure_bar_windows(struct x11_wm *wm) {
 				XCB_WINDOW_CLASS_INPUT_OUTPUT, wm->screen->root_visual,
 				XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK,
 				bar_vals);
+			curve_x11_apply_window_cursor(wm->conn, wm->bar_wins[i], wm->cursor);
 		} else {
 			uint32_t vals[4] = {
 				(uint32_t)(int32_t)o->x,
@@ -937,6 +940,7 @@ static void promote_focused_to_master(struct x11_wm *wm) {
 static void switch_workspace(struct x11_wm *wm, int ws) {
 	if (ws < 1) ws = 1;
 	if (ws > CURVE_NUM_WORKSPACES) ws = CURVE_NUM_WORKSPACES;
+	curve_shell_notify_hide();
 	if (ws == wm->current_ws) return;
 	wm->current_ws = ws;
 	if (ws < wm->ws_scroll) wm->ws_scroll = ws;
@@ -950,6 +954,7 @@ static void switch_workspace(struct x11_wm *wm, int ws) {
 static void move_focused_to_workspace(struct x11_wm *wm, int ws) {
 	if (ws < 1) ws = 1;
 	if (ws > CURVE_NUM_WORKSPACES) ws = CURVE_NUM_WORKSPACES;
+	curve_shell_notify_hide();
 	if (!wm->focused || wm->focused->workspace == ws) return;
 	wm->focused->workspace = ws;
 	wm->focused = NULL;
@@ -1700,6 +1705,7 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	/* Ctrl+K command palette */
 	if ((mods & XCB_MOD_MASK_CONTROL) && !(mods & (XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT)) &&
 			(sym == XKB_KEY_k || sym == XKB_KEY_K)) {
+		curve_shell_notify_hide();
 		spawn_palette();
 		return;
 	}
@@ -1720,21 +1726,25 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	}
 
 	if (shift) {
-		if (sym == XKB_KEY_e || sym == XKB_KEY_E) { wm->running = false; return; }
-		if (sym == XKB_KEY_l || sym == XKB_KEY_L) { spawn_hotkey("lock"); return; }
+		if (sym == XKB_KEY_e || sym == XKB_KEY_E) { curve_shell_notify_hide(); wm->running = false; return; }
+		if (sym == XKB_KEY_l || sym == XKB_KEY_L) { curve_shell_notify_hide(); spawn_hotkey("lock"); return; }
 		if (sym == XKB_KEY_f || sym == XKB_KEY_F) {
+			curve_shell_notify_hide();
 			if (wm->focused) set_fullscreen(wm, wm->focused, !wm->focused->fullscreen);
 			return;
 		}
 		if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+			curve_shell_notify_hide();
 			promote_focused_to_master(wm);
 			return;
 		}
 		if (sym == XKB_KEY_comma || sym == XKB_KEY_less) {
+			curve_shell_notify_hide();
 			focus_output_cycle(wm, -1, true);
 			return;
 		}
 		if (sym == XKB_KEY_period || sym == XKB_KEY_greater) {
+			curve_shell_notify_hide();
 			focus_output_cycle(wm, +1, true);
 			return;
 		}
@@ -1744,11 +1754,13 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	switch (sym) {
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter:
+		curve_shell_notify_hide();
 		spawn_command(resolve_x11_terminal());
 		break;
 	case XKB_KEY_space:
 	case XKB_KEY_d:
 	case XKB_KEY_D:
+		curve_shell_notify_hide();
 		spawn_palette();
 		break;
 	case XKB_KEY_m:
@@ -1761,16 +1773,19 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 		break;
 	case XKB_KEY_t:
 	case XKB_KEY_T:
+		curve_shell_notify_hide();
 		set_layout_mode(wm, curve_layout_next(wm->layout_mode));
 		break;
 	case XKB_KEY_h:
 	case XKB_KEY_H:
+		curve_shell_notify_hide();
 		wm->master_ratio -= 0.05f;
 		if (wm->master_ratio < CURVE_MASTER_MIN) wm->master_ratio = CURVE_MASTER_MIN;
 		arrange_workspace(wm);
 		break;
 	case XKB_KEY_l:
 	case XKB_KEY_L:
+		curve_shell_notify_hide();
 		wm->master_ratio += 0.05f;
 		if (wm->master_ratio > CURVE_MASTER_MAX) wm->master_ratio = CURVE_MASTER_MAX;
 		arrange_workspace(wm);
@@ -1779,24 +1794,30 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	case XKB_KEY_J:
 	case XKB_KEY_Tab:
 	case XKB_KEY_ISO_Left_Tab:
+		curve_shell_notify_hide();
 		focus_cycle(wm, +1);
 		break;
 	case XKB_KEY_k:
 	case XKB_KEY_K:
+		curve_shell_notify_hide();
 		focus_cycle(wm, -1);
 		break;
 	case XKB_KEY_comma:
+		curve_shell_notify_hide();
 		focus_output_cycle(wm, -1, false);
 		break;
 	case XKB_KEY_period:
+		curve_shell_notify_hide();
 		focus_output_cycle(wm, +1, false);
 		break;
 	case XKB_KEY_q:
 	case XKB_KEY_Q:
+		curve_shell_notify_hide();
 		close_client(wm, wm->focused);
 		break;
 	case XKB_KEY_f:
 	case XKB_KEY_F:
+		curve_shell_notify_hide();
 		toggle_maximize(wm, wm->focused);
 		break;
 	default:
@@ -1827,14 +1848,16 @@ static void handle_bar_button(struct x11_wm *wm, int out_idx, xcb_button_press_e
 	case BAR_HIT_WS_DOT:        if (ws >= 1) switch_workspace(wm, ws); break;
 	case BAR_HIT_WINDOW_MENU:   spawn_shell_view("--window-menu"); break;
 	case BAR_HIT_CLOCK:         spawn_shell_view("--calendar"); break;
-	case BAR_HIT_MEDIA_PREV:    spawn_hotkey("media-prev"); break;
-	case BAR_HIT_MEDIA_TOGGLE:  spawn_hotkey("media-play-pause"); break;
-	case BAR_HIT_MEDIA_NEXT:    spawn_hotkey("media-next"); break;
+	case BAR_HIT_MEDIA_PREV:    curve_shell_notify_hide(); spawn_hotkey("media-prev"); break;
+	case BAR_HIT_MEDIA_TOGGLE:  curve_shell_notify_hide(); spawn_hotkey("media-play-pause"); break;
+	case BAR_HIT_MEDIA_NEXT:    curve_shell_notify_hide(); spawn_hotkey("media-next"); break;
 	case BAR_HIT_TELEMETRY:
+		curve_shell_notify_hide();
 		spawn_command("if command -v btop >/dev/null 2>&1; then st -e btop; else st -e htop; fi");
 		break;
 	case BAR_HIT_QUICK_SETTINGS:spawn_shell_view("--quick-settings"); break;
 	case BAR_HIT_LAYOUT:
+		curve_shell_notify_hide();
 		set_layout_mode(wm, curve_layout_next(wm->layout_mode));
 		break;
 	default:
@@ -1861,7 +1884,7 @@ static void begin_x11_drag(struct x11_wm *wm, struct x11_client *c,
 	xcb_grab_pointer(wm->conn, 0, wm->root,
 		XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_RELEASE,
 		XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
-		XCB_NONE, XCB_NONE, XCB_CURRENT_TIME);
+		XCB_NONE, wm->cursor, XCB_CURRENT_TIME);
 	xcb_allow_events(wm->conn, XCB_ALLOW_ASYNC_POINTER, ts);
 	xcb_flush(wm->conn);
 }
@@ -1997,6 +2020,8 @@ int main(int argc, char *argv[]) {
 	}
 
 	signal(SIGPIPE, SIG_IGN);
+	setenv("XCURSOR_THEME", "Adwaita", 0);
+	setenv("XCURSOR_SIZE", "24", 0);
 	setenv("TERMINAL", resolve_x11_terminal(), 1);
 	setenv("MENU", resolve_x11_menu(), 1);
 
@@ -2062,6 +2087,12 @@ int main(int argc, char *argv[]) {
 		xcb_disconnect(wm.conn);
 		return 1;
 	}
+
+	/* Set pointy left_ptr cursor on root window (replacing X11's default XC_X_cursor)
+	 * and publish Xcursor.theme / Xcursor.size on RESOURCE_MANAGER. */
+	wm.cursor = curve_x11_load_left_ptr_cursor(wm.conn, wm.root);
+	curve_x11_apply_window_cursor(wm.conn, wm.root, wm.cursor);
+	curve_x11_publish_cursor_resources(wm.conn, wm.root);
 
 	const xcb_query_extension_reply_t *rr_ext = xcb_get_extension_data(wm.conn, &xcb_randr_id);
 	if (rr_ext && rr_ext->present) {
@@ -2290,6 +2321,7 @@ int main(int argc, char *argv[]) {
 		}
 	}
 	if (wm.bg_pixmap != XCB_NONE) xcb_free_pixmap(wm.conn, wm.bg_pixmap);
+	if (wm.cursor != XCB_NONE) xcb_free_cursor(wm.conn, wm.cursor);
 	if (wm.keysyms) xcb_key_symbols_free(wm.keysyms);
 	xcb_free_gc(wm.conn, wm.bar_gc);
 	xcb_flush(wm.conn);
