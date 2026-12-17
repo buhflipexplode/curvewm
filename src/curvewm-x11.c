@@ -1,18 +1,25 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * curvewm-x11 - Minimal XCB/X11 window manager for Curve Linux (yserver / X11).
+ * curvewm-x11 - XCB/X11 window manager for Curve Linux (yserver / X11)
+ * with full 0.2.0 Kerno-inspired desktop shell parity.
  *
- * Built on libxcb, xcb-keysyms, pixman-1, and fcft.
+ * Built on libxcb, xcb-keysyms, pixman-1, fcft, and libpng.
  */
 
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "bar_render.h"
+#include "ipc_proto.h"
+#include "layout.h"
+#include "sys_telemetry.h"
+#include "ui_draw.h"
+
+#include <ctype.h>
 #include <errno.h>
-#include <fcft/fcft.h>
+#include <fcntl.h>
 #include <getopt.h>
-#include <pixman.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -20,6 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,25 +38,13 @@
 #include <xcb/xcb_keysyms.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
-#define BAR_HEIGHT      28
-#define BORDER_WIDTH    2
-#define MIN_WIN_WIDTH   160
-#define MIN_WIN_HEIGHT  100
-#define HOTKEY_BIN      "/usr/lib/curvewm/curve-hotkey"
-
-/* Pebble icon font glyphs (U+E000..U+E15A) */
-#define PEBBLE_CURVE     "\xee\x85\x9a" /* U+E15A curve-linux */
-#define PEBBLE_LOGOUT    "\xee\x80\x86" /* U+E006 logout */
-#define PEBBLE_APP_GRID  "\xee\x80\x8c" /* U+E00C app-grid */
-#define PEBBLE_WS_ACTIVE "\xee\x80\xa0" /* U+E020 ws-active */
-#define PEBBLE_WIN_CLOSE "\xee\x80\xae" /* U+E02E win-close */
-#define PEBBLE_CLOCK     "\xee\x83\x84" /* U+E0C4 clock */
-#define PEBBLE_TERMINAL  "\xee\x84\xb0" /* U+E130 app-terminal */
-
-/* Curve Linux warm charcoal + #EA8383 rose brand palette (0x00RRGGBB / 0xAARRGGBB) */
-#define PIX_DESKTOP_BG      0x00181416u
-#define PIX_BORDER_ACTIVE   0x00ea8383u
-#define PIX_BORDER_INACTIVE 0x00382c2eu
+#define BORDER_WIDTH        2
+#define MIN_WIN_WIDTH       160
+#define MIN_WIN_HEIGHT      100
+#define HOTKEY_BIN          "/usr/bin/curve-hotkey"
+#define HOTKEY_BIN_FALLBACK "/usr/lib/curvewm/curve-hotkey"
+#define MAX_IPC_SUBS        16
+#define MAX_TILED_CLIENTS   64
 
 enum drag_mode {
 	DRAG_NONE = 0,
@@ -54,13 +53,30 @@ enum drag_mode {
 };
 
 struct x11_client {
-	struct x11_client *next;
+	struct x11_client *next; /* stable tile order list */
+	uint64_t id;
 	xcb_window_t win;
-	int16_t x, y;
-	uint16_t w, h;
-	int16_t saved_x, saved_y;
-	uint16_t saved_w, saved_h;
+	xcb_window_t frame;      /* XCB_NONE for frameless terminals */
+	bool frameless;
+	int workspace;           /* 1..10 */
+	bool mapped;             /* currently mapped on screen */
+	int ignore_unmap;
+
+	int x, y;                /* outer frame x,y */
+	int w, h;                /* client content w,h */
+	int saved_x, saved_y;
+	int saved_w, saved_h;
+	int saved_fs_x, saved_fs_y, saved_fs_w, saved_fs_h;
+	bool saved_fs_max;
+	bool saved_fs_floating;
+
 	bool maximized;
+	bool fullscreen;
+	bool minimized;
+	bool floating;
+	enum curve_title_btn hover_btn;
+
+	char app_id[128];
 	char title[256];
 };
 
@@ -71,6 +87,7 @@ struct x11_wm {
 	xcb_window_t root;
 	xcb_window_t bar_win;
 	xcb_gcontext_t bar_gc;
+	xcb_pixmap_t bg_pixmap;
 	uint16_t screen_w;
 	uint16_t screen_h;
 	uint8_t depth;
@@ -78,25 +95,47 @@ struct x11_wm {
 	xcb_atom_t atom_wm_protocols;
 	xcb_atom_t atom_wm_delete;
 	xcb_atom_t atom_wm_name;
+	xcb_atom_t atom_wm_class;
 	xcb_atom_t atom_net_wm_name;
 	xcb_atom_t atom_utf8_string;
 	xcb_atom_t atom_net_active;
 	xcb_atom_t atom_net_supported;
+	xcb_atom_t atom_xrootpmap;
+	xcb_atom_t atom_esetroot;
 
 	struct x11_client *clients;
 	struct x11_client *focused;
+	uint64_t next_id;
 	int cascade_idx;
 
+	/* Workspaces, layout, theme, wallpaper */
+	int current_ws;
+	int ws_scroll;
+	enum curve_layout_mode layout_mode;
+	float master_ratio;
+	enum curve_theme_id theme;
+	int scrim_pct;
+	bool no_bar;
+	bool bar_hidden_by_fullscreen;
+
+	/* Drag move/resize */
 	enum drag_mode drag;
 	struct x11_client *drag_client;
-	int16_t drag_start_x, drag_start_y;
-	int16_t drag_win_x, drag_win_y;
-	uint16_t drag_win_w, drag_win_h;
+	int drag_start_x, drag_start_y;
+	int drag_win_x, drag_win_y;
+	int drag_win_w, drag_win_h;
 
-	struct fcft_font *font;
-	struct fcft_font *font_bold;
-	int logout_btn_x;
-	char last_clock[16];
+	/* Fonts, bar hitboxes, telemetry */
+	struct curve_fonts fonts;
+	struct curve_telemetry telemetry;
+	struct curve_bar_hitboxes bar_hits;
+	char last_clock_key[32];
+
+	/* UNIX IPC server */
+	int ipc_fd;
+	char ipc_sock_path[256];
+	int ipc_subs[MAX_IPC_SUBS];
+
 	bool running;
 };
 
@@ -114,27 +153,88 @@ static void on_chld_sig(int sig) {
 }
 
 static void reap_children(void) {
-	if (!g_chld) {
-		return;
-	}
+	if (!g_chld) return;
 	g_chld = 0;
 	while (waitpid(-1, NULL, WNOHANG) > 0) {
-		/* reap exited child processes */
 	}
 }
 
+static uint64_t monotonic_ms(void) {
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+	return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static const char *resolve_hotkey_bin(void) {
+	if (access(HOTKEY_BIN, X_OK) == 0) return HOTKEY_BIN;
+	return HOTKEY_BIN_FALLBACK;
+}
+
 static void spawn_command(const char *cmd) {
-	if (!cmd || !*cmd) {
-		return;
-	}
+	if (!cmd || !*cmd) return;
 	pid_t pid = fork();
 	if (pid == 0) {
 		setsid();
 		signal(SIGCHLD, SIG_DFL);
 		signal(SIGINT, SIG_DFL);
 		signal(SIGTERM, SIG_DFL);
-		execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
-		_exit(127);
+		pid_t grand = fork();
+		if (grand == 0) {
+			execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
+			_exit(127);
+		}
+		_exit(grand < 0 ? 127 : 0);
+	} else if (pid > 0) {
+		while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+		}
+	}
+}
+
+static void spawn_hotkey(const char *arg) {
+	char cmd[128];
+	snprintf(cmd, sizeof(cmd), "%s %s", resolve_hotkey_bin(), arg);
+	spawn_command(cmd);
+}
+
+static const char *resolve_x11_terminal(void) {
+	const char *term = getenv("CURVEWM_X11_TERMINAL");
+	if (term && *term) return term;
+	term = getenv("TERMINAL");
+	if (term && *term && strcmp(term, "foot") != 0 && strcmp(term, "footclient") != 0) {
+		return term;
+	}
+	return "st";
+}
+
+static const char *resolve_x11_menu(void) {
+	const char *menu = getenv("CURVEWM_X11_MENU");
+	if (menu && *menu) return menu;
+	menu = getenv("MENU");
+	if (menu && *menu &&
+			strcmp(menu, "fuzzel") != 0 && strcmp(menu, "wofi") != 0 &&
+			strcmp(menu, "tofi") != 0 && strcmp(menu, "bemenu-wayland") != 0) {
+		return menu;
+	}
+	return "dmenu_run";
+}
+
+static void spawn_palette(void) {
+	if (access("/usr/bin/curve-palette", X_OK) == 0) {
+		spawn_command("/usr/bin/curve-palette");
+		return;
+	}
+	spawn_command(resolve_x11_menu());
+}
+
+static void spawn_shell_view(const char *flag) {
+	if (access("/usr/bin/curve-shell", X_OK) == 0) {
+		char cmd[128];
+		snprintf(cmd, sizeof(cmd), "/usr/bin/curve-shell %s", flag);
+		spawn_command(cmd);
+		return;
+	}
+	if (strcmp(flag, "--app-menu") == 0) {
+		spawn_palette();
 	}
 }
 
@@ -149,261 +249,190 @@ static xcb_atom_t intern_atom(xcb_connection_t *conn, const char *name) {
 	return atom;
 }
 
-/* ---------- UTF-8 & fcft + pixman bar rendering ---------- */
-
-static uint32_t utf8_next(const char **p) {
-	const unsigned char *s = (const unsigned char *)*p;
-	if (*s == 0) return 0;
-	if (*s < 0x80) { *p += 1; return *s; }
-	if ((*s & 0xe0) == 0xc0 && (s[1] & 0xc0) == 0x80) {
-		uint32_t cp = ((uint32_t)(s[0] & 0x1f) << 6) | (uint32_t)(s[1] & 0x3f);
-		*p += 2;
-		return cp;
-	}
-	if ((*s & 0xf0) == 0xe0 && (s[1] & 0xc0) == 0x80 && (s[2] & 0xc0) == 0x80) {
-		uint32_t cp = ((uint32_t)(s[0] & 0x0f) << 12) |
-			((uint32_t)(s[1] & 0x3f) << 6) | (uint32_t)(s[2] & 0x3f);
-		*p += 3;
-		return cp;
-	}
-	if ((*s & 0xf8) == 0xf0 && (s[1] & 0xc0) == 0x80 &&
-			(s[2] & 0xc0) == 0x80 && (s[3] & 0xc0) == 0x80) {
-		uint32_t cp = ((uint32_t)(s[0] & 0x07) << 18) |
-			((uint32_t)(s[1] & 0x3f) << 12) |
-			((uint32_t)(s[2] & 0x3f) << 6) | (uint32_t)(s[3] & 0x3f);
-		*p += 4;
-		return cp;
-	}
-	*p += 1;
-	return 0xfffd;
+static bool bar_is_visible(const struct x11_wm *wm) {
+	return !wm->no_bar && !wm->bar_hidden_by_fullscreen;
 }
 
-static void fill_rect_argb(uint32_t *pixels, int bw, int bh,
-		int x, int y, int w, int h, uint32_t argb) {
-	int x0 = x < 0 ? 0 : x;
-	int y0 = y < 0 ? 0 : y;
-	int x1 = (x + w) > bw ? bw : (x + w);
-	int y1 = (y + h) > bh ? bh : (y + h);
-	for (int row = y0; row < y1; row++) {
-		uint32_t *dst = pixels + (size_t)row * (size_t)bw + x0;
-		for (int col = x0; col < x1; col++) {
-			*dst++ = argb;
+static int active_bar_height(const struct x11_wm *wm) {
+	return bar_is_visible(wm) ? CURVE_BAR_HEIGHT : 0;
+}
+
+static xcb_window_t client_outer_win(const struct x11_client *c) {
+	return (c->frame != XCB_NONE) ? c->frame : c->win;
+}
+
+static int client_titlebar_h(const struct x11_client *c) {
+	if (!c || c->fullscreen || c->frameless || c->frame == XCB_NONE) return 0;
+	return CURVE_TITLEBAR_HEIGHT;
+}
+
+static int client_border_w(const struct x11_client *c) {
+	if (!c || c->fullscreen) return 0;
+	return BORDER_WIDTH;
+}
+
+static bool client_is_visible(const struct x11_wm *wm, const struct x11_client *c) {
+	return c && !c->minimized && c->workspace == wm->current_ws;
+}
+
+/* Forward declarations */
+static void arrange_workspace(struct x11_wm *wm);
+static void focus_client(struct x11_wm *wm, struct x11_client *c);
+static void draw_bar(struct x11_wm *wm);
+static void draw_client_titlebar(struct x11_wm *wm, struct x11_client *c);
+static void ipc_notify_subscribers(struct x11_wm *wm);
+static void switch_workspace(struct x11_wm *wm, int ws);
+static void move_focused_to_workspace(struct x11_wm *wm, int ws);
+static void set_layout_mode(struct x11_wm *wm, enum curve_layout_mode mode);
+static void toggle_maximize(struct x11_wm *wm, struct x11_client *c);
+static void set_fullscreen(struct x11_wm *wm, struct x11_client *c, bool fs);
+static void set_minimized(struct x11_wm *wm, struct x11_client *c, bool min);
+
+/* ---------- Pixel upload helper ---------- */
+
+static void upload_argb_strips(xcb_connection_t *conn, xcb_drawable_t dst,
+		xcb_gcontext_t gc, uint8_t depth, int w, int h, const uint32_t *pixels) {
+	if (w <= 0 || h <= 0 || !pixels) return;
+	size_t stride = (size_t)w * 4;
+	int strip_h = 16;
+	if (stride > 0 && (size_t)strip_h * stride > 65536) {
+		strip_h = (int)(65536 / stride);
+		if (strip_h < 1) strip_h = 1;
+	}
+	for (int y = 0; y < h; y += strip_h) {
+		int rows = (y + strip_h > h) ? (h - y) : strip_h;
+		xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, dst, gc,
+			(uint16_t)w, (uint16_t)rows, 0, (int16_t)y, 0, depth,
+			(uint32_t)((size_t)rows * stride),
+			(const uint8_t *)(pixels + (size_t)y * (size_t)w));
+	}
+}
+
+/* ---------- Wallpaper Root Pixmap ---------- */
+
+static void update_wallpaper(struct x11_wm *wm) {
+	int w = wm->screen_w;
+	int h = wm->screen_h;
+	if (w <= 0 || h <= 0) return;
+
+	uint32_t *pixels = malloc((size_t)w * (size_t)h * 4);
+	if (!pixels) return;
+
+	const char *wp_path = getenv("CURVEWM_WALLPAPER");
+	ui_render_wallpaper(wp_path, w, h, wm->scrim_pct, wm->theme, pixels);
+
+	if (wm->bg_pixmap != XCB_NONE) {
+		xcb_free_pixmap(wm->conn, wm->bg_pixmap);
+		wm->bg_pixmap = XCB_NONE;
+	}
+	wm->bg_pixmap = xcb_generate_id(wm->conn);
+	xcb_create_pixmap(wm->conn, wm->depth, wm->bg_pixmap, wm->root, (uint16_t)w, (uint16_t)h);
+	upload_argb_strips(wm->conn, wm->bg_pixmap, wm->bar_gc, wm->depth, w, h, pixels);
+	free(pixels);
+
+	uint32_t pval[1] = { wm->bg_pixmap };
+	xcb_change_window_attributes(wm->conn, wm->root, XCB_CW_BACK_PIXMAP, pval);
+	if (wm->atom_xrootpmap != XCB_ATOM_NONE) {
+		xcb_change_property(wm->conn, XCB_PROP_MODE_REPLACE, wm->root,
+			wm->atom_xrootpmap, XCB_ATOM_PIXMAP, 32, 1, &wm->bg_pixmap);
+	}
+	if (wm->atom_esetroot != XCB_ATOM_NONE) {
+		xcb_change_property(wm->conn, XCB_PROP_MODE_REPLACE, wm->root,
+			wm->atom_esetroot, XCB_ATOM_PIXMAP, 32, 1, &wm->bg_pixmap);
+	}
+	xcb_clear_area(wm->conn, 0, wm->root, 0, 0, (uint16_t)w, (uint16_t)h);
+	xcb_flush(wm->conn);
+}
+
+/* ---------- Top Status Bar & SSD Titlebar Rendering ---------- */
+
+static uint32_t compute_ws_occupied(const struct x11_wm *wm) {
+	uint32_t mask = 0;
+	for (struct x11_client *c = wm->clients; c; c = c->next) {
+		if (c->workspace >= 1 && c->workspace <= CURVE_NUM_WORKSPACES) {
+			mask |= (1u << (c->workspace - 1));
 		}
 	}
+	return mask;
 }
 
-static pixman_color_t argb_to_pixman(uint32_t argb) {
-	pixman_color_t c;
-	uint16_t a = (uint16_t)(((argb >> 24) & 0xff) * 257);
-	uint16_t r = (uint16_t)(((argb >> 16) & 0xff) * 257);
-	uint16_t g = (uint16_t)(((argb >> 8) & 0xff) * 257);
-	uint16_t b = (uint16_t)((argb & 0xff) * 257);
-	c.alpha = a;
-	c.red   = (uint16_t)(((uint32_t)r * a) / 65535);
-	c.green = (uint16_t)(((uint32_t)g * a) / 65535);
-	c.blue  = (uint16_t)(((uint32_t)b * a) / 65535);
-	return c;
-}
-
-static int measure_text(struct fcft_font *font, const char *text) {
-	if (!font || !text) return 0;
-	int w = 0;
-	const char *p = text;
-	uint32_t cp;
-	while ((cp = utf8_next(&p)) != 0) {
-		const struct fcft_glyph *g = fcft_rasterize_char_utf32(font, cp, FCFT_SUBPIXEL_NONE);
-		if (g) w += g->advance.x;
-	}
-	return w;
-}
-
-static int draw_text(pixman_image_t *dst, struct fcft_font *font,
-		const char *text, int x, int baseline_y, int max_x, uint32_t argb) {
-	if (!dst || !font || !text || !*text || x >= max_x) return x;
-	pixman_color_t pcol = argb_to_pixman(argb);
-	pixman_image_t *src = pixman_image_create_solid_fill(&pcol);
-	if (!src) return x;
-
-	int pen_x = x;
-	const char *p = text;
-	uint32_t cp;
-	while ((cp = utf8_next(&p)) != 0) {
-		const struct fcft_glyph *g = fcft_rasterize_char_utf32(font, cp, FCFT_SUBPIXEL_NONE);
-		if (!g) continue;
-		if (pen_x + g->advance.x > max_x) break;
-		if (g->pix && g->width > 0 && g->height > 0) {
-			int gx = pen_x + g->x;
-			int gy = baseline_y - g->y;
-			if (g->is_color_glyph) {
-				pixman_image_composite32(PIXMAN_OP_OVER, g->pix, NULL, dst,
-					0, 0, 0, 0, gx, gy, g->width, g->height);
-			} else {
-				pixman_image_composite32(PIXMAN_OP_OVER, src, g->pix, dst,
-					0, 0, 0, 0, gx, gy, g->width, g->height);
-			}
-		}
-		pen_x += g->advance.x;
-	}
-
-	pixman_image_unref(src);
-	return pen_x;
-}
-
-static void format_utc_clock(char *buf, size_t len) {
+static void format_clock_key(char *buf, size_t len) {
 	time_t now = time(NULL);
-	struct tm tm_utc;
-	if (gmtime_r(&now, &tm_utc)) {
-		snprintf(buf, len, "%02d:%02d UTC", tm_utc.tm_hour, tm_utc.tm_min);
+	struct tm lt;
+	if (localtime_r(&now, &lt)) {
+		snprintf(buf, len, "%04d%02d%02d%02d%02d",
+			lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min);
 	} else {
-		snprintf(buf, len, "--:-- UTC");
+		snprintf(buf, len, "none");
 	}
 }
 
 static void draw_bar(struct x11_wm *wm) {
+	if (!bar_is_visible(wm)) {
+		xcb_unmap_window(wm->conn, wm->bar_win);
+		memset(&wm->bar_hits, 0, sizeof(wm->bar_hits));
+		xcb_flush(wm->conn);
+		return;
+	}
+	xcb_map_window(wm->conn, wm->bar_win);
+
 	int w = wm->screen_w;
-	int h = BAR_HEIGHT;
+	int h = CURVE_BAR_HEIGHT;
 	if (w <= 0) return;
 
-	size_t stride = (size_t)w * 4;
-	uint32_t *pixels = calloc((size_t)h, stride);
+	uint32_t *pixels = calloc((size_t)w * (size_t)h, 4);
 	if (!pixels) return;
 
-	fill_rect_argb(pixels, w, h, 0, 0, w, h - 1, 0xff161214);
-	fill_rect_argb(pixels, w, h, 0, h - 1, w, 1, 0xffea8383);
+	format_clock_key(wm->last_clock_key, sizeof(wm->last_clock_key));
 
-	pixman_image_t *dst = pixman_image_create_bits(
-		PIXMAN_a8r8g8b8, w, h, pixels, (int)stride);
-	if (dst) {
-		struct fcft_font *f_main = wm->font;
-		struct fcft_font *f_bold = wm->font_bold ? wm->font_bold : wm->font;
-		int baseline = h / 2 + 4;
-		if (f_main) {
-			baseline = (h - 1 + f_main->ascent - f_main->descent) / 2;
-		}
+	struct curve_bar_state st;
+	memset(&st, 0, sizeof(st));
+	st.is_wayland = false;
+	st.theme = wm->theme;
+	st.active_ws = wm->current_ws;
+	st.ws_scroll = wm->ws_scroll;
+	st.ws_occupied = compute_ws_occupied(wm);
+	st.layout = wm->layout_mode;
+	st.has_focused = (wm->focused != NULL && client_is_visible(wm, wm->focused));
+	st.focused_app = st.has_focused ? wm->focused->app_id : NULL;
+	st.focused_title = st.has_focused ? wm->focused->title : NULL;
+	st.telemetry = &wm->telemetry.data;
 
-		const char *logo_icon = PEBBLE_CURVE;
-		const char *brand = "Curve Linux (X11)";
-		int logo_w = measure_text(f_main, logo_icon);
-		int brand_w = measure_text(f_bold, brand);
-		int logo_gap = (logo_w > 0) ? 5 : 0;
-		int badge_x = 8;
-		int badge_w = logo_w + logo_gap + (brand_w > 0 ? brand_w : 128) + 20;
-		fill_rect_argb(pixels, w, h, badge_x, 4, badge_w, h - 9, 0xff2e2022);
-		fill_rect_argb(pixels, w, h, badge_x, 4, 3, h - 9, 0xffea8383);
-		int badge_tx = badge_x + 10;
-		if (logo_w > 0) {
-			draw_text(dst, f_main, logo_icon, badge_tx, baseline, badge_x + badge_w - 4, 0xffea8383);
-			badge_tx += logo_w + logo_gap;
-		}
-		draw_text(dst, f_bold, brand, badge_tx, baseline, badge_x + badge_w - 4, 0xfffdf2f2);
-
-		const char *logout_icon = PEBBLE_LOGOUT;
-		const char *logout_lbl = "Logout";
-		int logout_iw = measure_text(f_main, logout_icon);
-		int logout_tw = measure_text(f_bold, logout_lbl);
-		int logout_gap = (logout_iw > 0) ? 5 : 0;
-		int logout_total = logout_iw + logout_gap + (logout_tw > 0 ? logout_tw : 50);
-		int btn_w = logout_total + 18;
-		int btn_h = h - 9;
-		int btn_y = 4;
-		int btn_x = w - btn_w - 8;
-		if (btn_x < 0) btn_x = 0;
-		fill_rect_argb(pixels, w, h, btn_x, btn_y, btn_w, btn_h, 0xffea8383);
-		if (btn_w > 2 && btn_h > 2) {
-			fill_rect_argb(pixels, w, h, btn_x + 1, btn_y + 1, btn_w - 2, btn_h - 2, 0xff181416);
-		}
-		int btn_tx = btn_x + (btn_w - logout_total) / 2;
-		if (logout_iw > 0) {
-			draw_text(dst, f_main, logout_icon, btn_tx, baseline, btn_x + btn_w - 3, 0xffea8383);
-			btn_tx += logout_iw + logout_gap;
-		}
-		draw_text(dst, f_bold, logout_lbl, btn_tx, baseline, btn_x + btn_w - 3, 0xffea8383);
-		wm->logout_btn_x = btn_x;
-
-		char clock_str[16];
-		format_utc_clock(clock_str, sizeof(clock_str));
-		snprintf(wm->last_clock, sizeof(wm->last_clock), "%s", clock_str);
-
-		const char *hints_str =
-			PEBBLE_TERMINAL " Alt+Enter  "
-			PEBBLE_APP_GRID " Alt+D  "
-			PEBBLE_WIN_CLOSE " Alt+Q  |  ";
-		const char *clk_icon = PEBBLE_CLOCK;
-		int hints_w = measure_text(f_main, hints_str);
-		int clk_iw = measure_text(f_main, clk_icon);
-		int clk_tw = measure_text(f_main, clock_str);
-		int clk_gap = (clk_iw > 0) ? 5 : 0;
-		int clk_total = clk_iw + clk_gap + clk_tw;
-		int right_limit = btn_x - 12;
-		bool show_hints = true;
-		int right_w = hints_w + clk_total;
-		int right_x = right_limit - right_w;
-		if (right_x < badge_x + badge_w + 16) {
-			show_hints = false;
-			right_w = clk_total;
-			right_x = right_limit - right_w;
-		}
-		if (right_x > badge_x + badge_w + 8 && right_limit > right_x) {
-			int rx = right_x;
-			if (show_hints) {
-				draw_text(dst, f_main, hints_str, rx, baseline, right_limit, 0xffd4bfc1);
-				rx += hints_w;
-			}
-			if (clk_iw > 0) {
-				draw_text(dst, f_main, clk_icon, rx, baseline, right_limit, 0xffea8383);
-				rx += clk_iw + clk_gap;
-			}
-			draw_text(dst, f_main, clock_str, rx, baseline, right_limit, 0xfff5eaea);
-		}
-
-		const char *title = (wm->focused && wm->focused->title[0])
-			? wm->focused->title : "Curve X11 Desktop";
-		int left_bound = badge_x + badge_w + 16;
-		int right_bound = (right_x > badge_x + badge_w + 8 ? right_x : btn_x) - 16;
-		if (right_bound > left_bound + 40) {
-			const char *win_icon = wm->focused ? PEBBLE_WS_ACTIVE : NULL;
-			int win_iw = win_icon ? measure_text(f_main, win_icon) : 0;
-			int win_gap = (win_iw > 0) ? 5 : 0;
-			int title_w = win_iw + win_gap + measure_text(f_main, title);
-			int avail = right_bound - left_bound;
-			int tx = left_bound + (title_w < avail ? (avail - title_w) / 2 : 0);
-			if (win_iw > 0) {
-				draw_text(dst, f_main, win_icon, tx, baseline, right_bound, 0xffea8383);
-				tx += win_iw + win_gap;
-			}
-			draw_text(dst, f_main, title, tx, baseline, right_bound,
-				wm->focused ? 0xfff5eaea : 0xff9a8588);
-		}
-
-		pixman_image_unref(dst);
-	}
-
-	/* Upload bar in horizontal strips to stay well below X11 max request size */
-	const int strip_h = 14;
-	for (int y = 0; y < h; y += strip_h) {
-		int rows = (y + strip_h > h) ? (h - y) : strip_h;
-		xcb_put_image(wm->conn, XCB_IMAGE_FORMAT_Z_PIXMAP, wm->bar_win, wm->bar_gc,
-			(uint16_t)w, (uint16_t)rows, 0, (int16_t)y, 0, wm->depth,
-			(uint32_t)((size_t)rows * stride),
-			(const uint8_t *)(pixels + (size_t)y * (size_t)w));
-	}
+	bar_render(pixels, w, h, &wm->fonts, &st, &wm->bar_hits);
+	upload_argb_strips(wm->conn, wm->bar_win, wm->bar_gc, wm->depth, w, h, pixels);
 	free(pixels);
 	xcb_flush(wm->conn);
 }
 
+static void draw_client_titlebar(struct x11_wm *wm, struct x11_client *c) {
+	if (!c || c->frame == XCB_NONE || c->frameless || c->fullscreen) return;
+	int w = c->w;
+	int h = CURVE_TITLEBAR_HEIGHT;
+	if (w <= 0) return;
+
+	uint32_t *pixels = calloc((size_t)w * (size_t)h, 4);
+	if (!pixels) return;
+
+	bar_draw_titlebar(pixels, w, h, &wm->fonts, wm->theme,
+		(wm->focused == c), c->maximized, c->hover_btn,
+		c->app_id, c->title);
+	upload_argb_strips(wm->conn, c->frame, wm->bar_gc, wm->depth, w, h, pixels);
+	free(pixels);
+}
+
 /* ---------- Client Management ---------- */
 
-static struct x11_client *find_client(struct x11_wm *wm, xcb_window_t win) {
+static struct x11_client *find_client_by_win(struct x11_wm *wm, xcb_window_t win) {
 	for (struct x11_client *c = wm->clients; c; c = c->next) {
-		if (c->win == win) return c;
+		if (c->win == win || (c->frame != XCB_NONE && c->frame == win)) return c;
 	}
 	return NULL;
 }
 
-static void fetch_client_title(struct x11_wm *wm, struct x11_client *c) {
+static void fetch_client_props(struct x11_wm *wm, struct x11_client *c) {
+	/* Fetch title */
 	xcb_atom_t atoms[2] = { wm->atom_net_wm_name, wm->atom_wm_name };
 	c->title[0] = '\0';
-
 	for (int i = 0; i < 2; i++) {
 		if (atoms[i] == XCB_ATOM_NONE) continue;
 		xcb_get_property_cookie_t ck = xcb_get_property(
@@ -416,27 +445,182 @@ static void fetch_client_title(struct x11_wm *wm, struct x11_client *c) {
 				memcpy(c->title, xcb_get_property_value(rep), (size_t)len);
 				c->title[len] = '\0';
 				free(rep);
-				return;
+				break;
 			}
 			free(rep);
 		}
 	}
-	snprintf(c->title, sizeof(c->title), "Window");
+
+	/* Fetch WM_CLASS (instance\0class\0) */
+	c->app_id[0] = '\0';
+	if (wm->atom_wm_class != XCB_ATOM_NONE) {
+		xcb_get_property_cookie_t ck = xcb_get_property(
+			wm->conn, 0, c->win, wm->atom_wm_class, XCB_ATOM_STRING, 0, 64);
+		xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
+		if (rep) {
+			int len = xcb_get_property_value_length(rep);
+			if (len > 0) {
+				const char *val = xcb_get_property_value(rep);
+				int n = 0;
+				while (n < len && val[n] != '\0' && n < (int)sizeof(c->app_id) - 1) {
+					c->app_id[n] = val[n];
+					n++;
+				}
+				c->app_id[n] = '\0';
+				if (c->app_id[0] == '\0' && n + 1 < len) {
+					snprintf(c->app_id, sizeof(c->app_id), "%.*s", len - n - 1, val + n + 1);
+				}
+			}
+			free(rep);
+		}
+	}
+
+	if (!c->title[0]) {
+		snprintf(c->title, sizeof(c->title), "%s", c->app_id[0] ? c->app_id : "Window");
+	}
+	if (!c->app_id[0]) {
+		snprintf(c->app_id, sizeof(c->app_id), "%s", c->title);
+	}
 }
 
-static void set_border_color(struct x11_wm *wm, struct x11_client *c, uint32_t pixel) {
-	xcb_change_window_attributes(wm->conn, c->win, XCB_CW_BORDER_PIXEL, &pixel);
+static void apply_client_border(struct x11_wm *wm, struct x11_client *c) {
+	const struct curve_palette *pal = curve_palette_get(wm->theme);
+	uint32_t col = ((wm->focused == c) ? pal->border_active : pal->border_inactive) & 0x00ffffffu;
+	xcb_change_window_attributes(wm->conn, client_outer_win(c), XCB_CW_BORDER_PIXEL, &col);
+	draw_client_titlebar(wm, c);
+}
+
+static void configure_client_geom(struct x11_wm *wm, struct x11_client *c) {
+	int bw = client_border_w(c);
+	int tbh = client_titlebar_h(c);
+	if (c->w < MIN_WIN_WIDTH) c->w = MIN_WIN_WIDTH;
+	if (c->h < MIN_WIN_HEIGHT) c->h = MIN_WIN_HEIGHT;
+
+	if (c->frame != XCB_NONE) {
+		uint32_t fvals[5] = {
+			(uint32_t)(int32_t)c->x,
+			(uint32_t)(int32_t)c->y,
+			(uint32_t)c->w,
+			(uint32_t)(c->h + tbh),
+			(uint32_t)bw
+		};
+		xcb_configure_window(wm->conn, c->frame,
+			XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+			XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
+			XCB_CONFIG_WINDOW_BORDER_WIDTH, fvals);
+		uint32_t cvals[5] = { 0, (uint32_t)tbh, (uint32_t)c->w, (uint32_t)c->h, 0 };
+		xcb_configure_window(wm->conn, c->win,
+			XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+			XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
+			XCB_CONFIG_WINDOW_BORDER_WIDTH, cvals);
+		draw_client_titlebar(wm, c);
+	} else {
+		uint32_t vals[5] = {
+			(uint32_t)(int32_t)c->x,
+			(uint32_t)(int32_t)c->y,
+			(uint32_t)c->w,
+			(uint32_t)c->h,
+			(uint32_t)bw
+		};
+		xcb_configure_window(wm->conn, c->win,
+			XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+			XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
+			XCB_CONFIG_WINDOW_BORDER_WIDTH, vals);
+	}
+}
+
+static void arrange_workspace(struct x11_wm *wm) {
+	bool has_fs = false;
+	for (struct x11_client *c = wm->clients; c; c = c->next) {
+		bool vis = client_is_visible(wm, c);
+		if (vis && c->fullscreen) has_fs = true;
+		xcb_window_t ow = client_outer_win(c);
+		if (vis && !c->mapped) {
+			xcb_map_window(wm->conn, ow);
+			if (c->frame != XCB_NONE) xcb_map_window(wm->conn, c->win);
+			c->mapped = true;
+		} else if (!vis && c->mapped) {
+			c->ignore_unmap++;
+			xcb_unmap_window(wm->conn, ow);
+			c->mapped = false;
+		}
+	}
+	wm->bar_hidden_by_fullscreen = has_fs;
+	int bar_h = active_bar_height(wm);
+
+	struct x11_client *tiled[MAX_TILED_CLIENTS];
+	int ntiled = 0;
+
+	for (struct x11_client *c = wm->clients; c; c = c->next) {
+		if (!client_is_visible(wm, c)) continue;
+		if (c->fullscreen) {
+			c->x = 0;
+			c->y = 0;
+			c->w = wm->screen_w;
+			c->h = wm->screen_h;
+			configure_client_geom(wm, c);
+			uint32_t stack[1] = { XCB_STACK_MODE_ABOVE };
+			xcb_configure_window(wm->conn, client_outer_win(c), XCB_CONFIG_WINDOW_STACK_MODE, stack);
+			continue;
+		}
+		if (c->maximized) {
+			int bw = client_border_w(c);
+			int tbh = client_titlebar_h(c);
+			c->x = 0;
+			c->y = bar_h;
+			c->w = wm->screen_w - 2 * bw;
+			c->h = wm->screen_h - bar_h - tbh - 2 * bw;
+			configure_client_geom(wm, c);
+			continue;
+		}
+		if (!c->floating && wm->layout_mode != CURVE_LAYOUT_FLOATING) {
+			if (ntiled < MAX_TILED_CLIENTS) tiled[ntiled++] = c;
+		} else {
+			if (c->y < bar_h) c->y = bar_h;
+			configure_client_geom(wm, c);
+		}
+	}
+
+	if (ntiled > 0 && wm->layout_mode != CURVE_LAYOUT_FLOATING) {
+		struct curve_rect usable = {
+			0, bar_h, wm->screen_w,
+			wm->screen_h > bar_h ? wm->screen_h - bar_h : wm->screen_h
+		};
+		struct curve_rect rects[MAX_TILED_CLIENTS];
+		if (curve_layout_compute(wm->layout_mode, usable, ntiled,
+				wm->master_ratio, rects)) {
+			for (int i = 0; i < ntiled; i++) {
+				struct x11_client *tc = tiled[i];
+				int bw = client_border_w(tc);
+				int tbh = client_titlebar_h(tc);
+				tc->x = rects[i].x;
+				tc->y = rects[i].y;
+				tc->w = rects[i].w - 2 * bw;
+				tc->h = rects[i].h - tbh - 2 * bw;
+				configure_client_geom(wm, tc);
+			}
+		}
+	}
+
+	if (bar_is_visible(wm)) {
+		uint32_t bar_stack[1] = { XCB_STACK_MODE_ABOVE };
+		xcb_configure_window(wm->conn, wm->bar_win, XCB_CONFIG_WINDOW_STACK_MODE, bar_stack);
+	}
+	draw_bar(wm);
+	ipc_notify_subscribers(wm);
 }
 
 static void focus_client(struct x11_wm *wm, struct x11_client *c) {
-	if (wm->focused && wm->focused != c) {
-		set_border_color(wm, wm->focused, PIX_BORDER_INACTIVE);
-	}
+	if (c && !client_is_visible(wm, c)) c = NULL;
+	struct x11_client *prev = wm->focused;
 	wm->focused = c;
+	if (prev && prev != c) {
+		apply_client_border(wm, prev);
+	}
 	if (c) {
-		set_border_color(wm, c, PIX_BORDER_ACTIVE);
+		apply_client_border(wm, c);
 		uint32_t stack[1] = { XCB_STACK_MODE_ABOVE };
-		xcb_configure_window(wm->conn, c->win, XCB_CONFIG_WINDOW_STACK_MODE, stack);
+		xcb_configure_window(wm->conn, client_outer_win(c), XCB_CONFIG_WINDOW_STACK_MODE, stack);
 		xcb_set_input_focus(wm->conn, XCB_INPUT_FOCUS_POINTER_ROOT, c->win, XCB_CURRENT_TIME);
 		if (wm->atom_net_active != XCB_ATOM_NONE) {
 			xcb_change_property(wm->conn, XCB_PROP_MODE_REPLACE, wm->root,
@@ -445,16 +629,90 @@ static void focus_client(struct x11_wm *wm, struct x11_client *c) {
 	} else {
 		xcb_set_input_focus(wm->conn, XCB_INPUT_FOCUS_POINTER_ROOT, wm->root, XCB_CURRENT_TIME);
 	}
-	/* Keep top bar above windows */
-	uint32_t bar_stack[1] = { XCB_STACK_MODE_ABOVE };
-	xcb_configure_window(wm->conn, wm->bar_win, XCB_CONFIG_WINDOW_STACK_MODE, bar_stack);
+	if (bar_is_visible(wm)) {
+		uint32_t bar_stack[1] = { XCB_STACK_MODE_ABOVE };
+		xcb_configure_window(wm->conn, wm->bar_win, XCB_CONFIG_WINDOW_STACK_MODE, bar_stack);
+	}
 	draw_bar(wm);
+	ipc_notify_subscribers(wm);
+}
+
+static void focus_first_visible(struct x11_wm *wm) {
+	for (struct x11_client *c = wm->clients; c; c = c->next) {
+		if (client_is_visible(wm, c)) {
+			focus_client(wm, c);
+			return;
+		}
+	}
+	focus_client(wm, NULL);
+}
+
+static void focus_cycle(struct x11_wm *wm, int dir) {
+	struct x11_client *vis[MAX_TILED_CLIENTS];
+	int n = 0, cur = -1;
+	for (struct x11_client *c = wm->clients; c; c = c->next) {
+		if (!client_is_visible(wm, c)) continue;
+		if (c == wm->focused) cur = n;
+		if (n < MAX_TILED_CLIENTS) vis[n++] = c;
+	}
+	if (n == 0) return;
+	if (n == 1) { focus_client(wm, vis[0]); return; }
+	int next = (cur < 0) ? 0 : ((cur + dir + n) % n);
+	focus_client(wm, vis[next]);
+}
+
+static void promote_focused_to_master(struct x11_wm *wm) {
+	if (!wm->focused || wm->clients == wm->focused) return;
+	struct x11_client **pp = &wm->clients;
+	while (*pp) {
+		if (*pp == wm->focused) {
+			*pp = wm->focused->next;
+			wm->focused->next = wm->clients;
+			wm->clients = wm->focused;
+			wm->focused->floating = false;
+			arrange_workspace(wm);
+			return;
+		}
+		pp = &(*pp)->next;
+	}
+}
+
+static void switch_workspace(struct x11_wm *wm, int ws) {
+	if (ws < 1) ws = 1;
+	if (ws > CURVE_NUM_WORKSPACES) ws = CURVE_NUM_WORKSPACES;
+	if (ws == wm->current_ws) return;
+	wm->current_ws = ws;
+	if (ws < wm->ws_scroll) wm->ws_scroll = ws;
+	if (ws > wm->ws_scroll + 4) wm->ws_scroll = ws - 4;
+	if (wm->ws_scroll < 1) wm->ws_scroll = 1;
+	if (wm->ws_scroll > 6) wm->ws_scroll = 6;
+	arrange_workspace(wm);
+	focus_first_visible(wm);
+}
+
+static void move_focused_to_workspace(struct x11_wm *wm, int ws) {
+	if (ws < 1) ws = 1;
+	if (ws > CURVE_NUM_WORKSPACES) ws = CURVE_NUM_WORKSPACES;
+	if (!wm->focused || wm->focused->workspace == ws) return;
+	wm->focused->workspace = ws;
+	wm->focused = NULL;
+	arrange_workspace(wm);
+	focus_first_visible(wm);
+}
+
+static void set_layout_mode(struct x11_wm *wm, enum curve_layout_mode mode) {
+	wm->layout_mode = mode;
+	if (mode != CURVE_LAYOUT_FLOATING) {
+		for (struct x11_client *c = wm->clients; c; c = c->next) {
+			if (client_is_visible(wm, c)) c->floating = false;
+		}
+	}
+	arrange_workspace(wm);
 }
 
 static void close_client(struct x11_wm *wm, struct x11_client *c) {
 	if (!c) return;
 	bool supports_delete = false;
-
 	xcb_get_property_cookie_t ck = xcb_get_property(
 		wm->conn, 0, c->win, wm->atom_wm_protocols, XCB_ATOM_ATOM, 0, 32);
 	xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
@@ -469,7 +727,6 @@ static void close_client(struct x11_wm *wm, struct x11_client *c) {
 		}
 		free(rep);
 	}
-
 	if (supports_delete && wm->atom_wm_delete != XCB_ATOM_NONE) {
 		xcb_client_message_event_t ev;
 		memset(&ev, 0, sizeof(ev));
@@ -488,37 +745,54 @@ static void close_client(struct x11_wm *wm, struct x11_client *c) {
 
 static void toggle_maximize(struct x11_wm *wm, struct x11_client *c) {
 	if (!c) return;
+	if (c->fullscreen) set_fullscreen(wm, c, false);
 	if (!c->maximized) {
-		c->saved_x = c->x;
-		c->saved_y = c->y;
-		c->saved_w = c->w;
-		c->saved_h = c->h;
+		c->saved_x = c->x; c->saved_y = c->y;
+		c->saved_w = c->w; c->saved_h = c->h;
 		c->maximized = true;
-		c->x = 0;
-		c->y = BAR_HEIGHT;
-		c->w = wm->screen_w > 2 * BORDER_WIDTH ? (uint16_t)(wm->screen_w - 2 * BORDER_WIDTH) : MIN_WIN_WIDTH;
-		c->h = wm->screen_h > BAR_HEIGHT + 2 * BORDER_WIDTH
-			? (uint16_t)(wm->screen_h - BAR_HEIGHT - 2 * BORDER_WIDTH) : MIN_WIN_HEIGHT;
 	} else {
 		c->maximized = false;
 		c->x = c->saved_x;
-		c->y = c->saved_y < BAR_HEIGHT ? BAR_HEIGHT : c->saved_y;
-		c->w = c->saved_w ? c->saved_w : 720;
-		c->h = c->saved_h ? c->saved_h : 440;
+		c->y = c->saved_y < active_bar_height(wm) ? active_bar_height(wm) : c->saved_y;
+		c->w = c->saved_w > 0 ? c->saved_w : 720;
+		c->h = c->saved_h > 0 ? c->saved_h : 440;
 	}
-	uint32_t vals[4] = {
-		(uint32_t)(int32_t)c->x, (uint32_t)(int32_t)c->y, c->w, c->h
-	};
-	xcb_configure_window(wm->conn, c->win,
-		XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
-		XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, vals);
-	xcb_flush(wm->conn);
+	arrange_workspace(wm);
+}
+
+static void set_fullscreen(struct x11_wm *wm, struct x11_client *c, bool fs) {
+	if (!c || c->fullscreen == fs) return;
+	if (fs) {
+		c->saved_fs_x = c->x; c->saved_fs_y = c->y;
+		c->saved_fs_w = c->w; c->saved_fs_h = c->h;
+		c->saved_fs_max = c->maximized;
+		c->saved_fs_floating = c->floating;
+		c->fullscreen = true;
+		c->maximized = false;
+	} else {
+		c->fullscreen = false;
+		c->maximized = c->saved_fs_max;
+		c->floating = c->saved_fs_floating;
+		c->x = c->saved_fs_x;
+		c->y = c->saved_fs_y;
+		c->w = c->saved_fs_w > 0 ? c->saved_fs_w : 720;
+		c->h = c->saved_fs_h > 0 ? c->saved_fs_h : 440;
+	}
+	arrange_workspace(wm);
+}
+
+static void set_minimized(struct x11_wm *wm, struct x11_client *c, bool min) {
+	if (!c || c->minimized == min) return;
+	c->minimized = min;
+	if (min && wm->focused == c) wm->focused = NULL;
+	arrange_workspace(wm);
+	if (min) focus_first_visible(wm);
+	else if (c->workspace == wm->current_ws) focus_client(wm, c);
 }
 
 static void manage_window(struct x11_wm *wm, xcb_window_t win) {
-	if (win == wm->bar_win || find_client(wm, win)) {
-		return;
-	}
+	if (win == wm->bar_win || find_client_by_win(wm, win)) return;
+
 	xcb_get_window_attributes_cookie_t ac = xcb_get_window_attributes(wm->conn, win);
 	xcb_get_window_attributes_reply_t *ar = xcb_get_window_attributes_reply(wm->conn, ac, NULL);
 	if (ar) {
@@ -533,7 +807,13 @@ static void manage_window(struct x11_wm *wm, xcb_window_t win) {
 
 	struct x11_client *c = calloc(1, sizeof(*c));
 	if (!c) return;
+	c->id = ++wm->next_id;
 	c->win = win;
+	c->frame = XCB_NONE;
+	c->workspace = wm->current_ws;
+
+	fetch_client_props(wm, c);
+	c->frameless = curve_is_frameless_terminal(c->app_id, c->title);
 
 	xcb_get_geometry_cookie_t gc = xcb_get_geometry(wm->conn, win);
 	xcb_get_geometry_reply_t *gr = xcb_get_geometry_reply(wm->conn, gc, NULL);
@@ -543,35 +823,45 @@ static void manage_window(struct x11_wm *wm, xcb_window_t win) {
 		if (gr->height >= MIN_WIN_HEIGHT) win_h = gr->height;
 		free(gr);
 	}
+	int bar_h = active_bar_height(wm);
 	if (win_w > wm->screen_w - 64) win_w = wm->screen_w - 64;
-	if (win_h > wm->screen_h - BAR_HEIGHT - 64) win_h = wm->screen_h - BAR_HEIGHT - 64;
+	if (win_h > wm->screen_h - bar_h - 64) win_h = wm->screen_h - bar_h - 64;
 	if (win_w < MIN_WIN_WIDTH) win_w = MIN_WIN_WIDTH;
 	if (win_h < MIN_WIN_HEIGHT) win_h = MIN_WIN_HEIGHT;
 
 	int step = (wm->cascade_idx++ % 6) * 28;
 	int x = (wm->screen_w - win_w) / 2 + step - 40;
-	int y = BAR_HEIGHT + 24 + step;
+	int y = bar_h + 24 + step;
 	if (x < 16) x = 16;
-	if (y < BAR_HEIGHT + 8) y = BAR_HEIGHT + 8;
+	if (y < bar_h + 8) y = bar_h + 8;
 
-	c->x = (int16_t)x;
-	c->y = (int16_t)y;
-	c->w = (uint16_t)win_w;
-	c->h = (uint16_t)win_h;
+	c->x = x; c->y = y;
+	c->w = win_w; c->h = win_h;
 
-	uint32_t cfg[5] = {
-		(uint32_t)(int32_t)c->x, (uint32_t)(int32_t)c->y,
-		c->w, c->h, BORDER_WIDTH
-	};
-	xcb_configure_window(wm->conn, win,
-		XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
-		XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
-		XCB_CONFIG_WINDOW_BORDER_WIDTH, cfg);
+	if (!c->frameless) {
+		/* Reparent non-terminal X11 window into 36px matte SSD frame */
+		const struct curve_palette *pal = curve_palette_get(wm->theme);
+		c->frame = xcb_generate_id(wm->conn);
+		uint32_t fvals[3] = {
+			pal->bg_surface & 0x00ffffffu,
+			pal->border_inactive & 0x00ffffffu,
+			XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |
+			XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW |
+			XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY
+		};
+		xcb_create_window(wm->conn, wm->depth, c->frame, wm->root,
+			(int16_t)c->x, (int16_t)c->y,
+			(uint16_t)c->w, (uint16_t)(c->h + CURVE_TITLEBAR_HEIGHT), BORDER_WIDTH,
+			XCB_WINDOW_CLASS_INPUT_OUTPUT, wm->screen->root_visual,
+			XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_EVENT_MASK, fvals);
+		xcb_change_save_set(wm->conn, XCB_SET_MODE_INSERT, win);
+		c->ignore_unmap++;
+		xcb_reparent_window(wm->conn, win, c->frame, 0, CURVE_TITLEBAR_HEIGHT);
+	}
 
 	uint32_t evmask[1] = { XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_ENTER_WINDOW };
 	xcb_change_window_attributes(wm->conn, win, XCB_CW_EVENT_MASK, evmask);
 
-	/* Grab clicks for click-to-focus and Alt+drag move/resize */
 	xcb_grab_button(wm->conn, 0, win, XCB_EVENT_MASK_BUTTON_PRESS,
 		XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE,
 		XCB_BUTTON_INDEX_1, XCB_MOD_MASK_ANY);
@@ -584,34 +874,364 @@ static void manage_window(struct x11_wm *wm, xcb_window_t win) {
 		XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE,
 		XCB_BUTTON_INDEX_3, XCB_MOD_MASK_1);
 
-	fetch_client_title(wm, c);
-	c->next = wm->clients;
-	wm->clients = c;
+	/* Append to tail of wm->clients so master slot stays stable */
+	struct x11_client **tail = &wm->clients;
+	while (*tail) tail = &(*tail)->next;
+	*tail = c;
 
-	xcb_map_window(wm->conn, win);
+	c->mapped = false;
+	arrange_workspace(wm);
 	focus_client(wm, c);
 }
 
-static void unmanage_window(struct x11_wm *wm, xcb_window_t win) {
+static void unmanage_window(struct x11_wm *wm, xcb_window_t win, bool is_unmap) {
 	struct x11_client **pp = &wm->clients;
 	while (*pp) {
-		if ((*pp)->win == win) {
-			struct x11_client *c = *pp;
+		struct x11_client *c = *pp;
+		if (c->win == win || (c->frame != XCB_NONE && c->frame == win)) {
+			if (is_unmap && c->ignore_unmap > 0) {
+				c->ignore_unmap--;
+				return;
+			}
 			*pp = c->next;
 			if (wm->drag_client == c) {
 				wm->drag = DRAG_NONE;
 				wm->drag_client = NULL;
 			}
+			if (c->frame != XCB_NONE) {
+				xcb_destroy_window(wm->conn, c->frame);
+			}
 			bool was_focused = (wm->focused == c);
 			free(c);
-			if (was_focused) {
-				wm->focused = NULL;
-				focus_client(wm, wm->clients);
-			}
+			if (was_focused) wm->focused = NULL;
+			arrange_workspace(wm);
+			if (was_focused) focus_first_visible(wm);
 			return;
 		}
 		pp = &(*pp)->next;
 	}
+}
+
+/* ---------- UNIX IPC Server ($XDG_RUNTIME_DIR/curvewm-x11.sock) ---------- */
+
+static void build_status_snapshot(struct x11_wm *wm,
+		struct curve_status_snapshot *st,
+		const char *apps_ptrs[64], char apps_buf[64][64]) {
+	memset(st, 0, sizeof(*st));
+	st->backend = "x11";
+	st->ws = wm->current_ws;
+	st->ws_occupied = compute_ws_occupied(wm);
+	st->layout = curve_layout_name(wm->layout_mode);
+	st->theme = (wm->theme == CURVE_THEME_LIGHT) ? "light" : "dark";
+	st->scrim = wm->scrim_pct;
+	st->bar_height = CURVE_BAR_HEIGHT;
+	st->bar_visible = bar_is_visible(wm) ? 1 : 0;
+
+	if (wm->focused && client_is_visible(wm, wm->focused)) {
+		st->focused_id = wm->focused->id;
+		st->focused_app = wm->focused->app_id[0] ? wm->focused->app_id : wm->focused->title;
+		st->focused_title = wm->focused->title;
+		st->focused_maximized = wm->focused->maximized ? 1 : 0;
+		st->focused_fullscreen = wm->focused->fullscreen ? 1 : 0;
+		st->focused_floating = (wm->focused->floating || wm->layout_mode == CURVE_LAYOUT_FLOATING) ? 1 : 0;
+		st->focused_minimized = wm->focused->minimized ? 1 : 0;
+	} else {
+		st->focused_app = "Desktop";
+		st->focused_title = "";
+	}
+
+	int count = 0, napps = 0;
+	for (struct x11_client *c = wm->clients; c; c = c->next) {
+		count++;
+		const char *aid = c->app_id[0] ? c->app_id : c->title;
+		if (aid && *aid && napps < 64) {
+			bool dup = false;
+			for (int i = 0; i < napps; i++) {
+				if (strcmp(apps_buf[i], aid) == 0) { dup = true; break; }
+			}
+			if (!dup) {
+				snprintf(apps_buf[napps], 64, "%s", aid);
+				apps_ptrs[napps] = apps_buf[napps];
+				napps++;
+			}
+		}
+	}
+	st->window_count = count;
+	st->apps_running = apps_ptrs;
+	st->apps_count = napps;
+}
+
+static void ipc_notify_subscribers(struct x11_wm *wm) {
+	bool any = false;
+	for (int i = 0; i < MAX_IPC_SUBS; i++) {
+		if (wm->ipc_subs[i] >= 0) { any = true; break; }
+	}
+	if (!any) return;
+
+	struct curve_status_snapshot st;
+	const char *apps_ptrs[64];
+	char apps_buf[64][64];
+	build_status_snapshot(wm, &st, apps_ptrs, apps_buf);
+
+	char json[4096];
+	int len = curve_format_status_json(json, sizeof(json), &st);
+	if (len <= 0) return;
+
+	for (int i = 0; i < MAX_IPC_SUBS; i++) {
+		int fd = wm->ipc_subs[i];
+		if (fd < 0) continue;
+		ssize_t n = send(fd, json, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+			close(fd);
+			wm->ipc_subs[i] = -1;
+		}
+	}
+}
+
+static void ipc_send_str(int fd, const char *s) {
+	(void)send(fd, s, strlen(s), MSG_NOSIGNAL);
+}
+
+static int parse_ws_arg(int cur, const char *arg) {
+	if (!arg || !*arg) return -1;
+	if (strcmp(arg, "next") == 0) return (cur % CURVE_NUM_WORKSPACES) + 1;
+	if (strcmp(arg, "prev") == 0) return ((cur + CURVE_NUM_WORKSPACES - 2) % CURVE_NUM_WORKSPACES) + 1;
+	int v = atoi(arg);
+	return (v >= 1 && v <= CURVE_NUM_WORKSPACES) ? v : -1;
+}
+
+static void ipc_handle_client(struct x11_wm *wm, int cfd) {
+	struct pollfd pfd = { .fd = cfd, .events = POLLIN };
+	if (poll(&pfd, 1, 200) <= 0) {
+		close(cfd);
+		return;
+	}
+	char line[512];
+	ssize_t n = read(cfd, line, sizeof(line) - 1);
+	if (n <= 0) {
+		close(cfd);
+		return;
+	}
+	line[n] = '\0';
+	char *nl = strpbrk(line, "\r\n");
+	if (nl) *nl = '\0';
+
+	char *tok[4] = { NULL, NULL, NULL, NULL };
+	int ntok = 0;
+	char *p = line;
+	while (*p && ntok < 4) {
+		while (*p && isspace((unsigned char)*p)) p++;
+		if (!*p) break;
+		tok[ntok++] = p;
+		while (*p && !isspace((unsigned char)*p)) p++;
+		if (*p) *p++ = '\0';
+	}
+	if (ntok == 0) {
+		ipc_send_str(cfd, "ERR empty\n");
+		close(cfd);
+		return;
+	}
+
+	if (strcmp(tok[0], "status") == 0) {
+		struct curve_status_snapshot st;
+		const char *apps_ptrs[64];
+		char apps_buf[64][64];
+		build_status_snapshot(wm, &st, apps_ptrs, apps_buf);
+		char out[4096];
+		if (ntok >= 2 && (strcmp(tok[1], "json") == 0 || strcmp(tok[1], "--json") == 0)) {
+			curve_format_status_json(out, sizeof(out), &st);
+		} else {
+			curve_format_status_kv(out, sizeof(out), &st);
+		}
+		ipc_send_str(cfd, out);
+		close(cfd);
+		return;
+	}
+
+	if (strcmp(tok[0], "subscribe") == 0) {
+		int slot = -1;
+		for (int i = 0; i < MAX_IPC_SUBS; i++) {
+			if (wm->ipc_subs[i] < 0) { slot = i; break; }
+		}
+		if (slot < 0) {
+			ipc_send_str(cfd, "ERR too_many_subscribers\n");
+			close(cfd);
+			return;
+		}
+		int flags = fcntl(cfd, F_GETFL, 0);
+		if (flags >= 0) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+		struct curve_status_snapshot st;
+		const char *apps_ptrs[64];
+		char apps_buf[64][64];
+		build_status_snapshot(wm, &st, apps_ptrs, apps_buf);
+		char json[4096];
+		curve_format_status_json(json, sizeof(json), &st);
+		ipc_send_str(cfd, json);
+		wm->ipc_subs[slot] = cfd;
+		return;
+	}
+
+	if (strcmp(tok[0], "ws") == 0 && ntok >= 2) {
+		int ws = parse_ws_arg(wm->current_ws, tok[1]);
+		if (ws < 1) ipc_send_str(cfd, "ERR invalid_ws\n");
+		else { switch_workspace(wm, ws); ipc_send_str(cfd, "OK\n"); }
+	} else if (strcmp(tok[0], "move-ws") == 0 && ntok >= 2) {
+		int ws = parse_ws_arg(wm->current_ws, tok[1]);
+		if (ws < 1) ipc_send_str(cfd, "ERR invalid_ws\n");
+		else { move_focused_to_workspace(wm, ws); ipc_send_str(cfd, "OK\n"); }
+	} else if (strcmp(tok[0], "layout") == 0 && ntok >= 2) {
+		enum curve_layout_mode m;
+		if (strcmp(tok[1], "cycle") == 0) {
+			set_layout_mode(wm, curve_layout_next(wm->layout_mode));
+			ipc_send_str(cfd, "OK\n");
+		} else if (curve_layout_parse(tok[1], &m)) {
+			set_layout_mode(wm, m);
+			ipc_send_str(cfd, "OK\n");
+		} else {
+			ipc_send_str(cfd, "ERR invalid_layout\n");
+		}
+	} else if (strcmp(tok[0], "focus") == 0 && ntok >= 2) {
+		if (strcmp(tok[1], "next") == 0) { focus_cycle(wm, +1); ipc_send_str(cfd, "OK\n"); }
+		else if (strcmp(tok[1], "prev") == 0) { focus_cycle(wm, -1); ipc_send_str(cfd, "OK\n"); }
+		else if (strcmp(tok[1], "master") == 0) { promote_focused_to_master(wm); ipc_send_str(cfd, "OK\n"); }
+		else if (strcmp(tok[1], "id") == 0 && ntok >= 3) {
+			uint64_t want = strtoull(tok[2], NULL, 0);
+			struct x11_client *found = NULL;
+			for (struct x11_client *c = wm->clients; c; c = c->next) {
+				if (c->id == want) { found = c; break; }
+			}
+			if (found) {
+				found->minimized = false;
+				if (found->workspace != wm->current_ws) switch_workspace(wm, found->workspace);
+				else arrange_workspace(wm);
+				focus_client(wm, found);
+				ipc_send_str(cfd, "OK\n");
+			} else ipc_send_str(cfd, "ERR not_found\n");
+		} else if (strcmp(tok[1], "app") == 0 && ntok >= 3) {
+			struct x11_client *found = NULL;
+			for (struct x11_client *c = wm->clients; c; c = c->next) {
+				if (strcasecmp(c->app_id, tok[2]) == 0 || strcasecmp(c->title, tok[2]) == 0) {
+					found = c; break;
+				}
+			}
+			if (found) {
+				found->minimized = false;
+				if (found->workspace != wm->current_ws) switch_workspace(wm, found->workspace);
+				else arrange_workspace(wm);
+				focus_client(wm, found);
+				ipc_send_str(cfd, "OK\n");
+			} else ipc_send_str(cfd, "ERR not_found\n");
+		} else ipc_send_str(cfd, "ERR invalid_focus\n");
+	} else if (strcmp(tok[0], "maximize") == 0) {
+		if (wm->focused) {
+			bool want = !wm->focused->maximized;
+			if (ntok >= 2 && strcmp(tok[1], "on") == 0) want = true;
+			else if (ntok >= 2 && strcmp(tok[1], "off") == 0) want = false;
+			if (want != wm->focused->maximized) toggle_maximize(wm, wm->focused);
+		}
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "minimize") == 0) {
+		if (ntok >= 2 && strcmp(tok[1], "off") == 0) {
+			for (struct x11_client *c = wm->clients; c; c = c->next) {
+				if (c->minimized && c->workspace == wm->current_ws) {
+					set_minimized(wm, c, false);
+					break;
+				}
+			}
+		} else if (wm->focused) {
+			set_minimized(wm, wm->focused, true);
+		}
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "fullscreen") == 0) {
+		if (wm->focused) {
+			bool want = !wm->focused->fullscreen;
+			if (ntok >= 2 && strcmp(tok[1], "on") == 0) want = true;
+			else if (ntok >= 2 && strcmp(tok[1], "off") == 0) want = false;
+			set_fullscreen(wm, wm->focused, want);
+		}
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "close") == 0) {
+		if (wm->focused) close_client(wm, wm->focused);
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "float-resize") == 0) {
+		if (wm->focused) {
+			if (wm->focused->maximized) toggle_maximize(wm, wm->focused);
+			if (wm->focused->fullscreen) set_fullscreen(wm, wm->focused, false);
+			wm->focused->floating = !wm->focused->floating;
+			arrange_workspace(wm);
+		}
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "scrim") == 0 && ntok >= 2) {
+		int v = atoi(tok[1]);
+		if (v < 0) v = 0;
+		if (v > 100) v = 100;
+		wm->scrim_pct = v;
+		update_wallpaper(wm);
+		ipc_notify_subscribers(wm);
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "theme") == 0 && ntok >= 2) {
+		if (strcmp(tok[1], "dark") == 0) wm->theme = CURVE_THEME_DARK;
+		else if (strcmp(tok[1], "light") == 0) wm->theme = CURVE_THEME_LIGHT;
+		else if (strcmp(tok[1], "toggle") == 0) {
+			wm->theme = (wm->theme == CURVE_THEME_DARK) ? CURVE_THEME_LIGHT : CURVE_THEME_DARK;
+		} else {
+			ipc_send_str(cfd, "ERR invalid_theme\n");
+			close(cfd);
+			return;
+		}
+		update_wallpaper(wm);
+		for (struct x11_client *c = wm->clients; c; c = c->next) {
+			apply_client_border(wm, c);
+		}
+		draw_bar(wm);
+		ipc_notify_subscribers(wm);
+		ipc_send_str(cfd, "OK\n");
+	} else {
+		ipc_send_str(cfd, "ERR unknown_command\n");
+	}
+	close(cfd);
+}
+
+static void ipc_server_init(struct x11_wm *wm) {
+	for (int i = 0; i < MAX_IPC_SUBS; i++) wm->ipc_subs[i] = -1;
+	wm->ipc_fd = -1;
+	curve_ipc_socket_path(wm->ipc_sock_path, sizeof(wm->ipc_sock_path), true);
+	unlink(wm->ipc_sock_path);
+
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return;
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	if (strlen(wm->ipc_sock_path) >= sizeof(sa.sun_path)) {
+		close(fd);
+		return;
+	}
+	memcpy(sa.sun_path, wm->ipc_sock_path, strlen(wm->ipc_sock_path) + 1);
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 16) != 0) {
+		close(fd);
+		return;
+	}
+	chmod(wm->ipc_sock_path, 0600);
+	wm->ipc_fd = fd;
+}
+
+static void ipc_server_fini(struct x11_wm *wm) {
+	for (int i = 0; i < MAX_IPC_SUBS; i++) {
+		if (wm->ipc_subs[i] >= 0) {
+			close(wm->ipc_subs[i]);
+			wm->ipc_subs[i] = -1;
+		}
+	}
+	if (wm->ipc_fd >= 0) {
+		close(wm->ipc_fd);
+		wm->ipc_fd = -1;
+	}
+	if (wm->ipc_sock_path[0]) unlink(wm->ipc_sock_path);
 }
 
 /* ---------- Key Grabs & Event Handling ---------- */
@@ -664,19 +1284,48 @@ static void grab_key_variants(struct x11_wm *wm, xcb_keysym_t sym,
 
 static void setup_key_grabs(struct x11_wm *wm) {
 	xcb_ungrab_key(wm->conn, XCB_GRAB_ANY, wm->root, XCB_MOD_MASK_ANY);
-	grab_key_variants(wm, XKB_KEY_Return,               36,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_KP_Enter,             104, XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_d,                    40,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_q,                    24,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_f,                    41,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_Tab,                  23,  XCB_MOD_MASK_1);
-	grab_key_variants(wm, XKB_KEY_ISO_Left_Tab,         23,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
-	grab_key_variants(wm, XKB_KEY_e,                    26,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
-	grab_key_variants(wm, XKB_KEY_l,                    46,  XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT);
+	uint16_t alt = XCB_MOD_MASK_1;
+	uint16_t alt_s = XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT;
+
+	/* Workspaces 1..0 */
+	static const xcb_keysym_t ws_syms[10] = {
+		XKB_KEY_1, XKB_KEY_2, XKB_KEY_3, XKB_KEY_4, XKB_KEY_5,
+		XKB_KEY_6, XKB_KEY_7, XKB_KEY_8, XKB_KEY_9, XKB_KEY_0
+	};
+	static const xcb_keycode_t ws_codes[10] = { 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+	for (int i = 0; i < 10; i++) {
+		grab_key_variants(wm, ws_syms[i], ws_codes[i], alt);
+		grab_key_variants(wm, ws_syms[i], ws_codes[i], alt_s);
+	}
+
+	grab_key_variants(wm, XKB_KEY_Return,               36,  alt);
+	grab_key_variants(wm, XKB_KEY_Return,               36,  alt_s);
+	grab_key_variants(wm, XKB_KEY_KP_Enter,             104, alt);
+	grab_key_variants(wm, XKB_KEY_KP_Enter,             104, alt_s);
+	grab_key_variants(wm, XKB_KEY_space,                65,  alt);
+	grab_key_variants(wm, XKB_KEY_d,                    40,  alt);
+	grab_key_variants(wm, XKB_KEY_k,                    45,  XCB_MOD_MASK_CONTROL);
+	grab_key_variants(wm, XKB_KEY_m,                    58,  alt);
+	grab_key_variants(wm, XKB_KEY_s,                    39,  alt);
+	grab_key_variants(wm, XKB_KEY_t,                    28,  alt);
+	grab_key_variants(wm, XKB_KEY_h,                    43,  alt);
+	grab_key_variants(wm, XKB_KEY_l,                    46,  alt);
+	grab_key_variants(wm, XKB_KEY_j,                    44,  alt);
+	grab_key_variants(wm, XKB_KEY_k,                    45,  alt);
+	grab_key_variants(wm, XKB_KEY_q,                    24,  alt);
+	grab_key_variants(wm, XKB_KEY_f,                    41,  alt);
+	grab_key_variants(wm, XKB_KEY_f,                    41,  alt_s);
+	grab_key_variants(wm, XKB_KEY_Tab,                  23,  alt);
+	grab_key_variants(wm, XKB_KEY_ISO_Left_Tab,         23,  alt_s);
+	grab_key_variants(wm, XKB_KEY_e,                    26,  alt_s);
+	grab_key_variants(wm, XKB_KEY_l,                    46,  alt_s);
 	grab_key_variants(wm, XKB_KEY_XF86AudioMute,        121, 0);
 	grab_key_variants(wm, XKB_KEY_XF86AudioLowerVolume, 122, 0);
 	grab_key_variants(wm, XKB_KEY_XF86AudioRaiseVolume, 123, 0);
 	grab_key_variants(wm, XKB_KEY_XF86AudioMicMute,     198, 0);
+	grab_key_variants(wm, XKB_KEY_XF86AudioPlay,        172, 0);
+	grab_key_variants(wm, XKB_KEY_XF86AudioNext,        171, 0);
+	grab_key_variants(wm, XKB_KEY_XF86AudioPrev,        173, 0);
 	grab_key_variants(wm, XKB_KEY_XF86MonBrightnessDown,232, 0);
 	grab_key_variants(wm, XKB_KEY_XF86MonBrightnessUp,  233, 0);
 	grab_key_variants(wm, XKB_KEY_Print,                107, 0);
@@ -687,18 +1336,32 @@ static void setup_key_grabs(struct x11_wm *wm) {
 
 static xcb_keysym_t fallback_evdev_keysym(xcb_keycode_t code) {
 	switch (code) {
+	case 10: return XKB_KEY_1; case 11: return XKB_KEY_2; case 12: return XKB_KEY_3;
+	case 13: return XKB_KEY_4; case 14: return XKB_KEY_5; case 15: return XKB_KEY_6;
+	case 16: return XKB_KEY_7; case 17: return XKB_KEY_8; case 18: return XKB_KEY_9;
+	case 19: return XKB_KEY_0;
 	case 36:  return XKB_KEY_Return;
 	case 104: return XKB_KEY_KP_Enter;
+	case 65:  return XKB_KEY_space;
 	case 40:  return XKB_KEY_d;
+	case 58:  return XKB_KEY_m;
+	case 39:  return XKB_KEY_s;
+	case 28:  return XKB_KEY_t;
+	case 43:  return XKB_KEY_h;
+	case 44:  return XKB_KEY_j;
+	case 45:  return XKB_KEY_k;
+	case 46:  return XKB_KEY_l;
 	case 24:  return XKB_KEY_q;
 	case 41:  return XKB_KEY_f;
 	case 23:  return XKB_KEY_Tab;
 	case 26:  return XKB_KEY_e;
-	case 46:  return XKB_KEY_l;
 	case 107: return XKB_KEY_Print;
 	case 121: return XKB_KEY_XF86AudioMute;
 	case 122: return XKB_KEY_XF86AudioLowerVolume;
 	case 123: return XKB_KEY_XF86AudioRaiseVolume;
+	case 171: return XKB_KEY_XF86AudioNext;
+	case 172: return XKB_KEY_XF86AudioPlay;
+	case 173: return XKB_KEY_XF86AudioPrev;
 	case 198: return XKB_KEY_XF86AudioMicMute;
 	case 232: return XKB_KEY_XF86MonBrightnessDown;
 	case 233: return XKB_KEY_XF86MonBrightnessUp;
@@ -706,93 +1369,111 @@ static xcb_keysym_t fallback_evdev_keysym(xcb_keycode_t code) {
 	}
 }
 
-static const char *resolve_x11_terminal(void) {
-	const char *term = getenv("CURVEWM_X11_TERMINAL");
-	if (term && *term) {
-		return term;
-	}
-	term = getenv("TERMINAL");
-	if (term && *term &&
-			strcmp(term, "foot") != 0 &&
-			strcmp(term, "footclient") != 0) {
-		return term;
-	}
-	return "st";
-}
-
-static const char *resolve_x11_menu(void) {
-	const char *menu = getenv("CURVEWM_X11_MENU");
-	if (menu && *menu) {
-		return menu;
-	}
-	menu = getenv("MENU");
-	if (menu && *menu &&
-			strcmp(menu, "fuzzel") != 0 &&
-			strcmp(menu, "wofi") != 0 &&
-			strcmp(menu, "tofi") != 0 &&
-			strcmp(menu, "bemenu-wayland") != 0) {
-		return menu;
-	}
-	return "dmenu_run";
-}
-
 static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	uint16_t mods = (ev->state & 0x00ffu) & ~LOCK_IGNORE_MASK;
 	xcb_keysym_t sym = wm->keysyms
 		? xcb_key_symbols_get_keysym(wm->keysyms, ev->detail, 0)
 		: XCB_NO_SYMBOL;
-	if (sym == XCB_NO_SYMBOL) {
-		sym = fallback_evdev_keysym(ev->detail);
-	}
+	if (sym == XCB_NO_SYMBOL) sym = fallback_evdev_keysym(ev->detail);
 
 	switch (sym) {
-	case XKB_KEY_XF86AudioRaiseVolume:
-		spawn_command(HOTKEY_BIN " vol-up");
-		return;
-	case XKB_KEY_XF86AudioLowerVolume:
-		spawn_command(HOTKEY_BIN " vol-down");
-		return;
-	case XKB_KEY_XF86AudioMute:
-		spawn_command(HOTKEY_BIN " vol-mute");
-		return;
-	case XKB_KEY_XF86AudioMicMute:
-		spawn_command(HOTKEY_BIN " mic-mute");
-		return;
-	case XKB_KEY_XF86MonBrightnessUp:
-		spawn_command(HOTKEY_BIN " bright-up");
-		return;
-	case XKB_KEY_XF86MonBrightnessDown:
-		spawn_command(HOTKEY_BIN " bright-down");
-		return;
+	case XKB_KEY_XF86AudioRaiseVolume: spawn_hotkey("vol-up"); return;
+	case XKB_KEY_XF86AudioLowerVolume: spawn_hotkey("vol-down"); return;
+	case XKB_KEY_XF86AudioMute:        spawn_hotkey("vol-mute"); return;
+	case XKB_KEY_XF86AudioMicMute:     spawn_hotkey("mic-mute"); return;
+	case XKB_KEY_XF86AudioPlay:
+	case XKB_KEY_XF86AudioPause:       spawn_hotkey("media-play-pause"); return;
+	case XKB_KEY_XF86AudioNext:        spawn_hotkey("media-next"); return;
+	case XKB_KEY_XF86AudioPrev:        spawn_hotkey("media-prev"); return;
+	case XKB_KEY_XF86MonBrightnessUp:  spawn_hotkey("bright-up"); return;
+	case XKB_KEY_XF86MonBrightnessDown:spawn_hotkey("bright-down"); return;
 	case XKB_KEY_Print:
 	case XKB_KEY_Sys_Req:
-		spawn_command((mods & XCB_MOD_MASK_SHIFT)
-			? HOTKEY_BIN " screenshot-region"
-			: HOTKEY_BIN " screenshot");
+		spawn_hotkey((mods & XCB_MOD_MASK_SHIFT) ? "screenshot-region" : "screenshot");
 		return;
 	default:
 		break;
 	}
 
-	if (!(mods & XCB_MOD_MASK_1)) {
+	/* Ctrl+K command palette */
+	if ((mods & XCB_MOD_MASK_CONTROL) && !(mods & (XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT)) &&
+			(sym == XKB_KEY_k || sym == XKB_KEY_K)) {
+		spawn_palette();
 		return;
 	}
-	if ((mods & XCB_MOD_MASK_SHIFT) && (sym == XKB_KEY_e || sym == XKB_KEY_E)) {
-		wm->running = false;
+
+	if (!(mods & XCB_MOD_MASK_1)) return;
+	bool shift = (mods & XCB_MOD_MASK_SHIFT) != 0;
+
+	/* Alt+1..0 / Alt+Shift+1..0 */
+	int ws_num = 0;
+	if (ev->detail >= 10 && ev->detail <= 18) ws_num = (int)(ev->detail - 9);
+	else if (ev->detail == 19) ws_num = 10;
+	else if (sym >= XKB_KEY_1 && sym <= XKB_KEY_9) ws_num = (int)(sym - XKB_KEY_1 + 1);
+	else if (sym == XKB_KEY_0) ws_num = 10;
+	if (ws_num >= 1 && ws_num <= CURVE_NUM_WORKSPACES) {
+		if (shift) move_focused_to_workspace(wm, ws_num);
+		else switch_workspace(wm, ws_num);
 		return;
 	}
-	if ((mods & XCB_MOD_MASK_SHIFT) && (sym == XKB_KEY_l || sym == XKB_KEY_L)) {
-		spawn_command(HOTKEY_BIN " lock");
+
+	if (shift) {
+		if (sym == XKB_KEY_e || sym == XKB_KEY_E) { wm->running = false; return; }
+		if (sym == XKB_KEY_l || sym == XKB_KEY_L) { spawn_hotkey("lock"); return; }
+		if (sym == XKB_KEY_f || sym == XKB_KEY_F) {
+			if (wm->focused) set_fullscreen(wm, wm->focused, !wm->focused->fullscreen);
+			return;
+		}
+		if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+			promote_focused_to_master(wm);
+			return;
+		}
 		return;
 	}
+
 	switch (sym) {
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter:
 		spawn_command(resolve_x11_terminal());
 		break;
+	case XKB_KEY_space:
 	case XKB_KEY_d:
 	case XKB_KEY_D:
-		spawn_command(resolve_x11_menu());
+		spawn_palette();
+		break;
+	case XKB_KEY_m:
+	case XKB_KEY_M:
+		spawn_shell_view("--app-menu");
+		break;
+	case XKB_KEY_s:
+	case XKB_KEY_S:
+		spawn_shell_view("--quick-settings");
+		break;
+	case XKB_KEY_t:
+	case XKB_KEY_T:
+		set_layout_mode(wm, curve_layout_next(wm->layout_mode));
+		break;
+	case XKB_KEY_h:
+	case XKB_KEY_H:
+		wm->master_ratio -= 0.05f;
+		if (wm->master_ratio < CURVE_MASTER_MIN) wm->master_ratio = CURVE_MASTER_MIN;
+		arrange_workspace(wm);
+		break;
+	case XKB_KEY_l:
+	case XKB_KEY_L:
+		wm->master_ratio += 0.05f;
+		if (wm->master_ratio > CURVE_MASTER_MAX) wm->master_ratio = CURVE_MASTER_MAX;
+		arrange_workspace(wm);
+		break;
+	case XKB_KEY_j:
+	case XKB_KEY_J:
+	case XKB_KEY_Tab:
+	case XKB_KEY_ISO_Left_Tab:
+		focus_cycle(wm, +1);
+		break;
+	case XKB_KEY_k:
+	case XKB_KEY_K:
+		focus_cycle(wm, -1);
 		break;
 	case XKB_KEY_q:
 	case XKB_KEY_Q:
@@ -802,49 +1483,100 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	case XKB_KEY_F:
 		toggle_maximize(wm, wm->focused);
 		break;
-	case XKB_KEY_Tab:
-	case XKB_KEY_ISO_Left_Tab:
-		if (wm->clients && wm->clients->next) {
-			struct x11_client *next = (wm->focused && wm->focused->next)
-				? wm->focused->next : wm->clients;
-			focus_client(wm, next);
+	default:
+		break;
+	}
+}
+
+static void handle_bar_button(struct x11_wm *wm, xcb_button_press_event_t *ev) {
+	int ws = 0;
+	enum curve_bar_hit hit = bar_hit_test(&wm->bar_hits, ev->event_x, ev->event_y, &ws);
+	/* Scroll wheel on workspace strip (buttons 4/5) */
+	if ((ev->detail == 4 || ev->detail == 5) &&
+			(hit == BAR_HIT_WS_DOT || hit == BAR_HIT_WS_STRIP)) {
+		if (ev->detail == 5) {
+			switch_workspace(wm, (wm->current_ws % CURVE_NUM_WORKSPACES) + 1);
+		} else {
+			switch_workspace(wm, ((wm->current_ws + CURVE_NUM_WORKSPACES - 2) % CURVE_NUM_WORKSPACES) + 1);
 		}
+		return;
+	}
+	if (ev->detail != 1) return;
+
+	switch (hit) {
+	case BAR_HIT_APP_MENU:      spawn_shell_view("--app-menu"); break;
+	case BAR_HIT_WS_DOT:        if (ws >= 1) switch_workspace(wm, ws); break;
+	case BAR_HIT_WINDOW_MENU:   spawn_shell_view("--window-menu"); break;
+	case BAR_HIT_CLOCK:         spawn_shell_view("--calendar"); break;
+	case BAR_HIT_MEDIA_PREV:    spawn_hotkey("media-prev"); break;
+	case BAR_HIT_MEDIA_TOGGLE:  spawn_hotkey("media-play-pause"); break;
+	case BAR_HIT_MEDIA_NEXT:    spawn_hotkey("media-next"); break;
+	case BAR_HIT_TELEMETRY:
+		spawn_command("if command -v btop >/dev/null 2>&1; then st -e btop; else st -e htop; fi");
+		break;
+	case BAR_HIT_QUICK_SETTINGS:spawn_shell_view("--quick-settings"); break;
+	case BAR_HIT_LAYOUT:
+		set_layout_mode(wm, curve_layout_next(wm->layout_mode));
 		break;
 	default:
 		break;
 	}
 }
 
+static void begin_x11_drag(struct x11_wm *wm, struct x11_client *c,
+		enum drag_mode mode, int root_x, int root_y, xcb_timestamp_t ts) {
+	if (c->fullscreen) set_fullscreen(wm, c, false);
+	if (c->maximized) toggle_maximize(wm, c);
+	if (!c->floating && wm->layout_mode != CURVE_LAYOUT_FLOATING) {
+		c->floating = true;
+		arrange_workspace(wm);
+	}
+	wm->drag = mode;
+	wm->drag_client = c;
+	wm->drag_start_x = root_x;
+	wm->drag_start_y = root_y;
+	wm->drag_win_x = c->x;
+	wm->drag_win_y = c->y;
+	wm->drag_win_w = c->w;
+	wm->drag_win_h = c->h;
+	xcb_grab_pointer(wm->conn, 0, wm->root,
+		XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_RELEASE,
+		XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
+		XCB_NONE, XCB_NONE, XCB_CURRENT_TIME);
+	xcb_allow_events(wm->conn, XCB_ALLOW_ASYNC_POINTER, ts);
+	xcb_flush(wm->conn);
+}
+
 static void handle_button_press(struct x11_wm *wm, xcb_button_press_event_t *ev) {
 	if (ev->event == wm->bar_win) {
-		if (ev->detail == 1 && wm->logout_btn_x > 0 && ev->event_x >= wm->logout_btn_x) {
-			spawn_command("/usr/bin/curve-logout");
-		}
+		handle_bar_button(wm, ev);
 		return;
 	}
-	struct x11_client *c = find_client(wm, ev->event);
-	if (!c && ev->child != XCB_NONE) {
-		c = find_client(wm, ev->child);
-	}
+
+	struct x11_client *c = find_client_by_win(wm, ev->event);
+	if (!c && ev->child != XCB_NONE) c = find_client_by_win(wm, ev->child);
 	if (c) {
 		focus_client(wm, c);
-		uint16_t mods = ev->state & ~(XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2);
+		/* Click directly on SSD titlebar frame */
+		if (c->frame != XCB_NONE && ev->event == c->frame && ev->detail == 1 &&
+				ev->event_y < CURVE_TITLEBAR_HEIGHT) {
+			enum curve_title_btn btn = titlebar_hit_test(c->w, CURVE_TITLEBAR_HEIGHT,
+				ev->event_x, ev->event_y);
+			if (btn == TITLE_BTN_CLOSE) {
+				close_client(wm, c);
+				return;
+			}
+			if (btn == TITLE_BTN_MAXIMIZE) {
+				toggle_maximize(wm, c);
+				return;
+			}
+			begin_x11_drag(wm, c, DRAG_MOVE, ev->root_x, ev->root_y, ev->time);
+			return;
+		}
+		uint16_t mods = ev->state & ~LOCK_IGNORE_MASK;
 		if ((mods & XCB_MOD_MASK_1) && (ev->detail == 1 || ev->detail == 3)) {
-			if (c->maximized) toggle_maximize(wm, c);
-			wm->drag = (ev->detail == 1) ? DRAG_MOVE : DRAG_RESIZE;
-			wm->drag_client = c;
-			wm->drag_start_x = ev->root_x;
-			wm->drag_start_y = ev->root_y;
-			wm->drag_win_x = c->x;
-			wm->drag_win_y = c->y;
-			wm->drag_win_w = c->w;
-			wm->drag_win_h = c->h;
-			xcb_grab_pointer(wm->conn, 0, wm->root,
-				XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_RELEASE,
-				XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
-				XCB_NONE, XCB_NONE, XCB_CURRENT_TIME);
-			xcb_allow_events(wm->conn, XCB_ALLOW_ASYNC_POINTER, ev->time);
-			xcb_flush(wm->conn);
+			begin_x11_drag(wm, c, (ev->detail == 1) ? DRAG_MOVE : DRAG_RESIZE,
+				ev->root_x, ev->root_y, ev->time);
 			return;
 		}
 	}
@@ -853,42 +1585,64 @@ static void handle_button_press(struct x11_wm *wm, xcb_button_press_event_t *ev)
 }
 
 static void handle_motion(struct x11_wm *wm, xcb_motion_notify_event_t *ev) {
-	if (wm->drag == DRAG_NONE || !wm->drag_client) return;
-	struct x11_client *c = wm->drag_client;
-	int dx = ev->root_x - wm->drag_start_x;
-	int dy = ev->root_y - wm->drag_start_y;
+	if (wm->drag != DRAG_NONE && wm->drag_client) {
+		struct x11_client *c = wm->drag_client;
+		int dx = ev->root_x - wm->drag_start_x;
+		int dy = ev->root_y - wm->drag_start_y;
+		int bar_h = active_bar_height(wm);
 
-	if (wm->drag == DRAG_MOVE) {
-		int nx = wm->drag_win_x + dx;
-		int ny = wm->drag_win_y + dy;
-		if (ny < BAR_HEIGHT) ny = BAR_HEIGHT;
-		c->x = (int16_t)nx;
-		c->y = (int16_t)ny;
-		uint32_t vals[2] = { (uint32_t)(int32_t)c->x, (uint32_t)(int32_t)c->y };
-		xcb_configure_window(wm->conn, c->win, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, vals);
-	} else if (wm->drag == DRAG_RESIZE) {
-		int nw = wm->drag_win_w + dx;
-		int nh = wm->drag_win_h + dy;
-		if (nw < MIN_WIN_WIDTH) nw = MIN_WIN_WIDTH;
-		if (nh < MIN_WIN_HEIGHT) nh = MIN_WIN_HEIGHT;
-		c->w = (uint16_t)nw;
-		c->h = (uint16_t)nh;
-		uint32_t vals[2] = { c->w, c->h };
-		xcb_configure_window(wm->conn, c->win, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, vals);
+		if (wm->drag == DRAG_MOVE) {
+			int nx = wm->drag_win_x + dx;
+			int ny = wm->drag_win_y + dy;
+			if (ny < bar_h) ny = bar_h;
+			c->x = nx;
+			c->y = ny;
+			uint32_t vals[2] = { (uint32_t)(int32_t)c->x, (uint32_t)(int32_t)c->y };
+			xcb_configure_window(wm->conn, client_outer_win(c),
+				XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, vals);
+		} else if (wm->drag == DRAG_RESIZE) {
+			int nw = wm->drag_win_w + dx;
+			int nh = wm->drag_win_h + dy;
+			if (nw < MIN_WIN_WIDTH) nw = MIN_WIN_WIDTH;
+			if (nh < MIN_WIN_HEIGHT) nh = MIN_WIN_HEIGHT;
+			c->w = nw;
+			c->h = nh;
+			configure_client_geom(wm, c);
+		}
+		xcb_flush(wm->conn);
+		return;
 	}
-	xcb_flush(wm->conn);
+
+	/* Titlebar button hover highlight */
+	struct x11_client *c = find_client_by_win(wm, ev->event);
+	if (c && c->frame != XCB_NONE && ev->event == c->frame) {
+		enum curve_title_btn btn = titlebar_hit_test(c->w, CURVE_TITLEBAR_HEIGHT,
+			ev->event_x, ev->event_y);
+		if (c->hover_btn != btn) {
+			c->hover_btn = btn;
+			draw_client_titlebar(wm, c);
+			xcb_flush(wm->conn);
+		}
+	}
 }
 
 static void handle_configure_request(struct x11_wm *wm, xcb_configure_request_event_t *ev) {
+	struct x11_client *c = find_client_by_win(wm, ev->window);
+	if (c && !c->floating && wm->layout_mode != CURVE_LAYOUT_FLOATING) {
+		configure_client_geom(wm, c);
+		xcb_flush(wm->conn);
+		return;
+	}
 	uint32_t vals[7];
 	uint16_t mask = 0;
 	int i = 0;
+	int bar_h = active_bar_height(wm);
 	if (ev->value_mask & XCB_CONFIG_WINDOW_X) {
 		mask |= XCB_CONFIG_WINDOW_X;
 		vals[i++] = (uint32_t)(int32_t)ev->x;
 	}
 	if (ev->value_mask & XCB_CONFIG_WINDOW_Y) {
-		int16_t y = ev->y < BAR_HEIGHT ? BAR_HEIGHT : ev->y;
+		int16_t y = ev->y < bar_h ? (int16_t)bar_h : ev->y;
 		mask |= XCB_CONFIG_WINDOW_Y;
 		vals[i++] = (uint32_t)(int32_t)y;
 	}
@@ -917,26 +1671,30 @@ static void handle_configure_request(struct x11_wm *wm, xcb_configure_request_ev
 }
 
 static void usage(const char *prog) {
-	fprintf(stderr, "Usage: %s [-s startup-command] [-h]\n", prog);
+	fprintf(stderr, "Usage: %s [-s startup-command] [--no-bar] [-h]\n", prog);
 }
 
 int main(int argc, char *argv[]) {
 	const char *startup_cmd = NULL;
+	bool no_bar = false;
+	enum { OPT_NO_BAR = 256 };
+	static const struct option long_opts[] = {
+		{ "startup", required_argument, NULL, 's' },
+		{ "no-bar",  no_argument,       NULL, OPT_NO_BAR },
+		{ "help",    no_argument,       NULL, 'h' },
+		{ NULL,      0,                 NULL, 0   },
+	};
 	int opt;
-	while ((opt = getopt(argc, argv, "s:h")) != -1) {
+	while ((opt = getopt_long(argc, argv, "s:h", long_opts, NULL)) != -1) {
 		switch (opt) {
-		case 's':
-			startup_cmd = optarg;
-			break;
-		case 'h':
-			usage(argv[0]);
-			return 0;
-		default:
-			usage(argv[0]);
-			return 1;
+		case 's': startup_cmd = optarg; break;
+		case OPT_NO_BAR: no_bar = true; break;
+		case 'h': usage(argv[0]); return 0;
+		default: usage(argv[0]); return 1;
 		}
 	}
 
+	signal(SIGPIPE, SIG_IGN);
 	setenv("TERMINAL", resolve_x11_terminal(), 1);
 	setenv("MENU", resolve_x11_menu(), 1);
 
@@ -953,14 +1711,18 @@ int main(int argc, char *argv[]) {
 
 	struct x11_wm wm = {0};
 	wm.running = true;
+	wm.current_ws = 1;
+	wm.ws_scroll = 1;
+	wm.layout_mode = CURVE_LAYOUT_MASTER_STACK;
+	wm.master_ratio = CURVE_MASTER_DEFAULT;
+	wm.theme = CURVE_THEME_DARK;
+	wm.scrim_pct = 28;
+	wm.no_bar = no_bar;
+	wm.bg_pixmap = XCB_NONE;
+	wm.ipc_fd = -1;
 
-	if (fcft_init(FCFT_LOG_COLORIZE_NEVER, false, FCFT_LOG_CLASS_ERROR)) {
-		const char *font_pat = getenv("CURVEWM_FONT");
-		if (!font_pat || !*font_pat) font_pat = "monospace:size=10";
-		const char *names[3] = { font_pat, "Pebble:size=11", "sans-serif:size=10" };
-		wm.font = fcft_from_name(3, names, NULL);
-		wm.font_bold = fcft_from_name(3, names, "weight=bold");
-	}
+	ui_fonts_init(&wm.fonts);
+	sys_telemetry_init(&wm.telemetry);
 
 	int screen_num = 0;
 	wm.conn = xcb_connect(NULL, &screen_num);
@@ -971,18 +1733,16 @@ int main(int argc, char *argv[]) {
 
 	const xcb_setup_t *setup = xcb_get_setup(wm.conn);
 	xcb_screen_iterator_t iter = xcb_setup_roots_iterator(setup);
-	for (int i = 0; i < screen_num; i++) {
-		xcb_screen_next(&iter);
-	}
+	for (int i = 0; i < screen_num; i++) xcb_screen_next(&iter);
 	wm.screen = iter.data;
 	wm.root = wm.screen->root;
 	wm.screen_w = wm.screen->width_in_pixels;
 	wm.screen_h = wm.screen->height_in_pixels;
 	wm.depth = wm.screen->root_depth;
 
-	/* Claim window manager SubstructureRedirect and KeyPress on root window */
+	const struct curve_palette *pal = curve_palette_get(wm.theme);
 	uint32_t root_vals[2] = {
-		PIX_DESKTOP_BG,
+		pal->bg_backdrop & 0x00ffffffu,
 		XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT |
 		XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY |
 		XCB_EVENT_MASK_STRUCTURE_NOTIFY |
@@ -998,15 +1758,17 @@ int main(int argc, char *argv[]) {
 		xcb_disconnect(wm.conn);
 		return 1;
 	}
-	xcb_clear_area(wm.conn, 0, wm.root, 0, 0, wm.screen_w, wm.screen_h);
 
 	wm.atom_wm_protocols = intern_atom(wm.conn, "WM_PROTOCOLS");
 	wm.atom_wm_delete    = intern_atom(wm.conn, "WM_DELETE_WINDOW");
 	wm.atom_wm_name      = intern_atom(wm.conn, "WM_NAME");
+	wm.atom_wm_class     = intern_atom(wm.conn, "WM_CLASS");
 	wm.atom_net_wm_name  = intern_atom(wm.conn, "_NET_WM_NAME");
 	wm.atom_utf8_string  = intern_atom(wm.conn, "UTF8_STRING");
 	wm.atom_net_active   = intern_atom(wm.conn, "_NET_ACTIVE_WINDOW");
 	wm.atom_net_supported = intern_atom(wm.conn, "_NET_SUPPORTED");
+	wm.atom_xrootpmap    = intern_atom(wm.conn, "_XROOTPMAP_ID");
+	wm.atom_esetroot     = intern_atom(wm.conn, "ESETROOT_PMAP_ID");
 
 	if (wm.atom_net_supported != XCB_ATOM_NONE) {
 		xcb_atom_t supported[2] = { wm.atom_net_active, wm.atom_net_wm_name };
@@ -1014,25 +1776,26 @@ int main(int argc, char *argv[]) {
 			wm.atom_net_supported, XCB_ATOM_ATOM, 32, 2, supported);
 	}
 
-	/* Create 28px top status bar window */
+	/* Create 38px top status bar window */
 	wm.bar_win = xcb_generate_id(wm.conn);
 	uint32_t bar_vals[3] = {
-		0x00161214u,
+		pal->bg_shell_x11 & 0x00ffffffu,
 		1,
 		XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS
 	};
 	xcb_create_window(wm.conn, wm.depth, wm.bar_win, wm.root,
-		0, 0, wm.screen_w, BAR_HEIGHT, 0,
+		0, 0, wm.screen_w, CURVE_BAR_HEIGHT, 0,
 		XCB_WINDOW_CLASS_INPUT_OUTPUT, wm.screen->root_visual,
 		XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK,
 		bar_vals);
 	wm.bar_gc = xcb_generate_id(wm.conn);
 	xcb_create_gc(wm.conn, wm.bar_gc, wm.bar_win, 0, NULL);
-	xcb_map_window(wm.conn, wm.bar_win);
 
 	wm.keysyms = xcb_key_symbols_alloc(wm.conn);
 	setup_key_grabs(&wm);
 
+	ipc_server_init(&wm);
+	update_wallpaper(&wm);
 	draw_bar(&wm);
 	xcb_flush(wm.conn);
 
@@ -1041,6 +1804,8 @@ int main(int argc, char *argv[]) {
 	}
 
 	int xfd = xcb_get_file_descriptor(wm.conn);
+	uint64_t next_poll_ms = monotonic_ms() + 2000;
+
 	while (wm.running && !g_stop && !xcb_connection_has_error(wm.conn)) {
 		reap_children();
 
@@ -1055,21 +1820,18 @@ int main(int argc, char *argv[]) {
 				handle_configure_request(&wm, (xcb_configure_request_event_t *)ev);
 				break;
 			case XCB_UNMAP_NOTIFY:
-				unmanage_window(&wm, ((xcb_unmap_notify_event_t *)ev)->window);
+				unmanage_window(&wm, ((xcb_unmap_notify_event_t *)ev)->window, true);
 				break;
 			case XCB_DESTROY_NOTIFY:
-				unmanage_window(&wm, ((xcb_destroy_notify_event_t *)ev)->window);
+				unmanage_window(&wm, ((xcb_destroy_notify_event_t *)ev)->window, false);
 				break;
 			case XCB_KEY_PRESS:
 				handle_key_press(&wm, (xcb_key_press_event_t *)ev);
 				break;
 			case XCB_MAPPING_NOTIFY: {
 				xcb_mapping_notify_event_t *me = (xcb_mapping_notify_event_t *)ev;
-				if (wm.keysyms) {
-					xcb_refresh_keyboard_mapping(wm.keysyms, me);
-				}
-				if (me->request == XCB_MAPPING_KEYBOARD ||
-						me->request == XCB_MAPPING_MODIFIER) {
+				if (wm.keysyms) xcb_refresh_keyboard_mapping(wm.keysyms, me);
+				if (me->request == XCB_MAPPING_KEYBOARD || me->request == XCB_MAPPING_MODIFIER) {
 					setup_key_grabs(&wm);
 				}
 				break;
@@ -1088,49 +1850,139 @@ int main(int argc, char *argv[]) {
 			case XCB_MOTION_NOTIFY:
 				handle_motion(&wm, (xcb_motion_notify_event_t *)ev);
 				break;
-			case XCB_PROPERTY_NOTIFY: {
-				xcb_property_notify_event_t *pe = (xcb_property_notify_event_t *)ev;
-				struct x11_client *c = find_client(&wm, pe->window);
-				if (c && (pe->atom == wm.atom_wm_name || pe->atom == wm.atom_net_wm_name)) {
-					fetch_client_title(&wm, c);
-					if (c == wm.focused) draw_bar(&wm);
+			case XCB_LEAVE_NOTIFY: {
+				xcb_leave_notify_event_t *le = (xcb_leave_notify_event_t *)ev;
+				struct x11_client *c = find_client_by_win(&wm, le->event);
+				if (c && c->frame == le->event && c->hover_btn != TITLE_BTN_NONE) {
+					c->hover_btn = TITLE_BTN_NONE;
+					draw_client_titlebar(&wm, c);
+					xcb_flush(wm.conn);
 				}
 				break;
 			}
-			case XCB_EXPOSE:
-				if (((xcb_expose_event_t *)ev)->window == wm.bar_win) {
-					draw_bar(&wm);
+			case XCB_PROPERTY_NOTIFY: {
+				xcb_property_notify_event_t *pe = (xcb_property_notify_event_t *)ev;
+				struct x11_client *c = find_client_by_win(&wm, pe->window);
+				if (c && (pe->atom == wm.atom_wm_name || pe->atom == wm.atom_net_wm_name ||
+						pe->atom == wm.atom_wm_class)) {
+					fetch_client_props(&wm, c);
+					draw_client_titlebar(&wm, c);
+					if (c == wm.focused) {
+						draw_bar(&wm);
+						ipc_notify_subscribers(&wm);
+					}
 				}
 				break;
+			}
+			case XCB_EXPOSE: {
+				xcb_expose_event_t *ee = (xcb_expose_event_t *)ev;
+				if (ee->window == wm.bar_win) {
+					draw_bar(&wm);
+				} else {
+					struct x11_client *c = find_client_by_win(&wm, ee->window);
+					if (c && c->frame == ee->window) {
+						draw_client_titlebar(&wm, c);
+						xcb_flush(wm.conn);
+					}
+				}
+				break;
+			}
 			default:
 				break;
 			}
 			free(ev);
 		}
 
-		struct pollfd pfd = { .fd = xfd, .events = POLLIN };
-		int pr = poll(&pfd, 1, 5000);
-		if (pr == 0) {
-			char now_clock[16];
-			format_utc_clock(now_clock, sizeof(now_clock));
-			if (strcmp(now_clock, wm.last_clock) != 0) {
+		struct pollfd pfds[3 + MAX_IPC_SUBS];
+		int nfds = 0;
+		pfds[nfds++] = (struct pollfd){ .fd = xfd, .events = POLLIN };
+		int ipc_idx = -1;
+		if (wm.ipc_fd >= 0) {
+			ipc_idx = nfds;
+			pfds[nfds++] = (struct pollfd){ .fd = wm.ipc_fd, .events = POLLIN };
+		}
+		int helper_idx = -1;
+		if (wm.telemetry.helper_fd >= 0) {
+			helper_idx = nfds;
+			pfds[nfds++] = (struct pollfd){ .fd = wm.telemetry.helper_fd, .events = POLLIN };
+		}
+		int sub_map[MAX_IPC_SUBS];
+		int nsub_poll = 0;
+		for (int i = 0; i < MAX_IPC_SUBS; i++) {
+			if (wm.ipc_subs[i] >= 0) {
+				sub_map[nsub_poll++] = i;
+				pfds[nfds++] = (struct pollfd){ .fd = wm.ipc_subs[i], .events = POLLIN };
+			}
+		}
+
+		uint64_t now = monotonic_ms();
+		int timeout = (now >= next_poll_ms) ? 0 : (int)(next_poll_ms - now);
+		if (timeout > 2000) timeout = 2000;
+
+		int pr = poll(pfds, (nfds_t)nfds, timeout);
+		if (pr > 0) {
+			if (ipc_idx >= 0 && (pfds[ipc_idx].revents & POLLIN)) {
+				for (;;) {
+					int cfd = accept(wm.ipc_fd, NULL, NULL);
+					if (cfd < 0) break;
+					fcntl(cfd, F_SETFD, FD_CLOEXEC);
+					ipc_handle_client(&wm, cfd);
+				}
+			}
+			if (helper_idx >= 0 && (pfds[helper_idx].revents & (POLLIN | POLLHUP))) {
+				if (sys_telemetry_drain_async(&wm.telemetry)) {
+					draw_bar(&wm);
+				}
+			}
+			int sub_base = nfds - nsub_poll;
+			for (int k = 0; k < nsub_poll; k++) {
+				short re = pfds[sub_base + k].revents;
+				if (re & (POLLIN | POLLHUP | POLLERR)) {
+					int slot = sub_map[k];
+					char tmp[64];
+					ssize_t rn = read(wm.ipc_subs[slot], tmp, sizeof(tmp));
+					if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK) ||
+							(re & (POLLHUP | POLLERR))) {
+						close(wm.ipc_subs[slot]);
+						wm.ipc_subs[slot] = -1;
+					}
+				}
+			}
+		}
+
+		now = monotonic_ms();
+		if (now >= next_poll_ms) {
+			next_poll_ms = now + 2000;
+			bool changed = sys_telemetry_poll(&wm.telemetry);
+			char ck_now[32];
+			format_clock_key(ck_now, sizeof(ck_now));
+			if (changed || strcmp(ck_now, wm.last_clock_key) != 0) {
 				draw_bar(&wm);
 			}
 		}
 	}
 
+	ipc_server_fini(&wm);
+
+	/* Cleanly reparent framed clients back to root on shutdown */
 	while (wm.clients) {
-		struct x11_client *next = wm.clients->next;
-		free(wm.clients);
-		wm.clients = next;
+		struct x11_client *c = wm.clients;
+		wm.clients = c->next;
+		if (c->frame != XCB_NONE) {
+			xcb_reparent_window(wm.conn, c->win, wm.root, (int16_t)c->x, (int16_t)c->y);
+			xcb_destroy_window(wm.conn, c->frame);
+		}
+		if (!c->mapped) xcb_map_window(wm.conn, c->win);
+		free(c);
 	}
+	if (wm.bg_pixmap != XCB_NONE) xcb_free_pixmap(wm.conn, wm.bg_pixmap);
 	if (wm.keysyms) xcb_key_symbols_free(wm.keysyms);
 	xcb_free_gc(wm.conn, wm.bar_gc);
 	xcb_destroy_window(wm.conn, wm.bar_win);
+	xcb_flush(wm.conn);
 	xcb_disconnect(wm.conn);
 
-	if (wm.font_bold) fcft_destroy(wm.font_bold);
-	if (wm.font) fcft_destroy(wm.font);
-	fcft_fini();
+	sys_telemetry_fini(&wm.telemetry);
+	ui_fonts_fini(&wm.fonts);
 	return 0;
 }

@@ -4,45 +4,45 @@
 .Os
 .Sh NAME
 .Nm curvewm
-.Nd Wayland desktop compositor and window manager for Curve Linux
+.Nd Wayland desktop compositor and hybrid window manager for Curve Linux
 .Sh SYNOPSIS
 .Nm
 .Op Fl s Ar command
 .Op Fl y | Fl -yserver
+.Op Fl -no-bar
 .Op Fl h
 .Sh DESCRIPTION
 .Nm
-is a minimal Wayland compositor and stacking window manager built on
+is a permissive 0BSD Wayland compositor and hybrid tiling/floating window
+manager built on
 .Sy wlroots
 0.18,
 .Sy pixman ,
+.Sy fcft ,
 and
-.Sy fcft .
-It provides a desktop background, a 28-pixel top status bar displaying the
-focused window title, keybinding hints, UTC clock, and a clickable
-.Ic Logout
-button that invokes
-.Ic curve-logout ,
-server-side window
-borders and titlebars for
-.Sq xdg_toplevel
-surfaces, and
-.Sq wlr-layer-shell-v1
-support for launchers and overlays,
-.Sq ext-idle-notify-v1
-for idle daemons such as
-.Ic swayidle ,
+.Sy libpng .
+It provides 10 workspaces, a 3-mode hybrid layout engine
+.Pq Master-Stack with 10px gaps, Gapless with 2px dividers, and Free Floating ,
+a bundled architectural brutalist concrete wallpaper with configurable matte
+dark scrim
+.Pq auto-yielding to external background layer surfaces such as Ic swaybg ,
+a 38-pixel Kerno-style top status bar with Pebble icons, live hardware
+telemetry, auto-hiding MPRIS media controls, and clickable pill triggers
+.Pq auto-hiding when an external top bar claims an exclusive zone or with Fl -no-bar ,
+frameless terminal windows for
+.Ic foot
 and
-.Sq wlr-output-power-management-v1
-for display power control
-.Pq with Pa /usr/lib/curvewm/curve-dpms .
-.Pp
-If hardware-accelerated rendering cannot be initialized on the active DRM/KMS
-device,
-.Nm
-automatically falls back to the
-.Sy pixman
-software renderer.
+.Ic st ,
+refined 36-pixel server-side titlebars for non-terminal windows,
+a UNIX IPC control socket
+.Pq Pa $XDG_RUNTIME_DIR/curvewm.sock
+controlled by
+.Ic curvewm-ctl ,
+and support for
+.Sq wlr-layer-shell-v1 ,
+.Sq ext-idle-notify-v1 ,
+and
+.Sq wlr-output-power-management-v1 .
 .Sh OPTIONS
 .Bl -tag -width Ds
 .It Fl s Ar command
@@ -50,95 +50,98 @@ Execute
 .Ar command
 through
 .Pa /bin/sh Fl c
-after the Wayland display socket is ready and
-.Ev WAYLAND_DISPLAY
-has been exported.
+after the Wayland display socket and IPC socket are ready.
 .It Fl y , Fl -yserver
 Launch
 .Sy yserver
-in rootless Wayland mode
-.Pq Fl displayfd Ar N Fl -rootless
-and export
+in rootless Wayland mode and export
 .Ev DISPLAY
-to child applications for seamless X11-on-Wayland integration.
+to child applications.
+.It Fl -no-bar
+Disable the built-in 38-pixel top status bar.
 .It Fl h
 Print a brief usage summary and exit.
 .El
 .Sh KEYBINDINGS
-.Bl -tag -width "Alt+Shift+E"
-.It Ic Alt+Enter
+.Bl -tag -width "Alt+Shift+Return"
+.It Ic Alt+1..0
+Switch to workspace 1 through 10.
+.It Ic Alt+Shift+1..0
+Move the focused window to workspace 1 through 10.
+.It Ic Alt+T
+Cycle layout mode: Master-Stack, Gapless, Floating.
+.It Ic Alt+H , Alt+L
+Decrease or increase the master pane split ratio.
+.It Ic Alt+J , Alt+K , Alt+Tab
+Cycle focus across visible windows on the active workspace.
+.It Ic Alt+Shift+Return
+Promote the focused window to the master slot.
+.It Ic Alt+Return
 Spawn the terminal emulator configured by
 .Ev TERMINAL
-(defaults to
-.Ic foot ) .
-.It Ic Alt+D
-Spawn the application launcher configured by
-.Ev MENU
-(defaults to
-.Ic fuzzel ) .
-.It Ic Alt+Q
-Request that the focused window close.
+.Pq defaults to Ic foot .
+.It Ic Alt+Space , Alt+D , Ctrl+K
+Open the command palette via
+.Ic curve-palette
+.Pq falling back to Ev MENU No or Ic fuzzel .
+.It Ic Alt+M
+Open the application menu via
+.Ic curve-shell Fl -app-menu .
+.It Ic Alt+S
+Open quick settings via
+.Ic curve-shell Fl -quick-settings .
 .It Ic Alt+F
 Toggle maximization on the focused window.
-.It Ic Alt+Tab
-Cycle focus to the next mapped window.
+.It Ic Alt+Shift+F
+Toggle fullscreen mode on the focused window.
+.It Ic Alt+Q
+Close the focused window.
 .It Ic Alt+Shift+L
 Lock the session via
-.Pa /usr/lib/curvewm/curve-hotkey .
+.Ic curve-hotkey lock .
 .It Ic Alt+Shift+E
 Terminate the compositor session cleanly.
 .It Ic Print , Shift+Print
 Capture a full-screen or region screenshot to
 .Pa ~/Pictures/Screenshots .
 .It Ic XF86Audio* , XF86MonBrightness*
-Adjust audio volume, mute state, and display backlight brightness.
-.It Ic Alt+LeftClick
-Move the window under the pointer interactively.
-Dragging a window titlebar performs the same action without holding
-.Ic Alt .
-.It Ic Alt+RightClick
-Resize the window under the pointer interactively.
+Adjust volume, mute, media playback, and display backlight via
+.Ic curve-hotkey .
+.It Ic Alt+LeftClick , Alt+RightClick
+Move or resize the window under the pointer interactively.
 .El
 .Sh ENVIRONMENT
 .Bl -tag -width "WLR_NO_HARDWARE_CURSORS"
 .It Ev TERMINAL
 Command executed by
-.Ic Alt+Enter .
+.Ic Alt+Return .
 Defaults to
 .Dq foot .
 .It Ev MENU
-Command executed by
-.Ic Alt+D .
+Fallback launcher when
+.Ic curve-palette
+is unavailable.
 Defaults to
 .Dq fuzzel .
 .It Ev CURVEWM_FONT
-Fontconfig pattern passed to
-.Sy fcft
-for rendering the status bar and window titlebars.
+Override fontconfig pattern for status bar and titlebar typography.
+.It Ev CURVEWM_WALLPAPER
+Path to an alternate PNG wallpaper.
 Defaults to
-.Dq monospace:size=10 .
-.It Ev WLR_RENDERER
-Overrides the wlroots renderer backend (for example
-.Dq pixman
-or
-.Dq gles2 ) .
-.It Ev WLR_NO_HARDWARE_CURSORS
-When set to
-.Dq 1 ,
-disables DRM hardware cursor planes and uses software cursor rendering.
+.Pa /usr/share/backgrounds/curve/concrete.png .
 .It Ev XDG_RUNTIME_DIR
-Directory in which the Wayland display socket is created.
+Directory for the Wayland socket and
+.Pa curvewm.sock .
 .El
 .Sh EXIT STATUS
 .Ex -std
 .Sh SEE ALSO
-.Ic curvewm-x11 ,
+.Ic curve-hotkey ,
 .Ic curve-logout ,
-.Ic startcurve ,
-.Ic starty ,
+.Ic curvewm-ctl ,
+.Ic curvewm-x11 ,
 .Ic foot ,
 .Ic fuzzel ,
-.Ic yserver ,
-.Ic seatd
+.Ic startcurve
 .Sh AUTHORS
 .An buhflipexplode Aq Mt buhflipexplode@proton.me

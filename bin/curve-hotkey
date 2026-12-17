@@ -1,10 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 #
-# curve-hotkey - Hardware media, brightness, screenshot, and lock helper for curvewm.
+# curve-hotkey - Hardware volume, brightness, media (MPRIS), screenshot, and
+# lock helper for curvewm, curvewm-x11, and curve-shell.
 set -eu
 
 action=${1:-}
+arg2=${2:-}
 
 try_cmd() {
 	cmd=$1
@@ -12,6 +14,155 @@ try_cmd() {
 	if command -v "$cmd" >/dev/null 2>&1; then
 		"$cmd" "$@" >/dev/null 2>&1 && return 0
 	fi
+	return 1
+}
+
+clamp_int() {
+	val=$1
+	lo=$2
+	hi=$3
+	case "$val" in
+	''|*[!0-9]*) val=$lo ;;
+	esac
+	[ "$val" -lt "$lo" ] && val=$lo
+	[ "$val" -gt "$hi" ] && val=$hi
+	printf '%d' "$val"
+}
+
+do_vol_get() {
+	if command -v wpctl >/dev/null 2>&1; then
+		out=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)
+		if [ -n "$out" ]; then
+			muted="unmuted"
+			case "$out" in
+			*MUTED*) muted="muted" ;;
+			esac
+			pct=$(printf '%s\n' "$out" | awk '{
+				for (i = 1; i <= NF; i++) {
+					if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
+						printf "%d", ($i * 100.0 + 0.5);
+						exit;
+					}
+				}
+			}')
+			if [ -n "$pct" ]; then
+				printf '%s %s\n' "$pct" "$muted"
+				return 0
+			fi
+		fi
+	fi
+
+	if command -v pamixer >/dev/null 2>&1; then
+		pct=$(pamixer --get-volume 2>/dev/null || true)
+		if [ -n "$pct" ]; then
+			muted="unmuted"
+			if [ "$(pamixer --get-mute 2>/dev/null || echo false)" = "true" ]; then
+				muted="muted"
+			fi
+			printf '%s %s\n' "$pct" "$muted"
+			return 0
+		fi
+	fi
+
+	if command -v pactl >/dev/null 2>&1; then
+		out=$(pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null || true)
+		if [ -n "$out" ]; then
+			pct=$(printf '%s\n' "$out" | awk -F'%' 'NR==1 {
+				n = split($1, a, " ");
+				gsub(/[^0-9]/, "", a[n]);
+				if (a[n] != "") print a[n];
+			}')
+			muted="unmuted"
+			case "$(pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null || true)" in
+			*yes*) muted="muted" ;;
+			esac
+			if [ -n "$pct" ]; then
+				printf '%s %s\n' "$pct" "$muted"
+				return 0
+			fi
+		fi
+	fi
+
+	if command -v amixer >/dev/null 2>&1; then
+		out=$(amixer sget Master 2>/dev/null || true)
+		if [ -n "$out" ]; then
+			pct=$(printf '%s\n' "$out" | awk -F'[][]' '/%/ { gsub(/%/, "", $2); print $2; exit }')
+			muted="unmuted"
+			case "$out" in
+			*"[off]"*) muted="muted" ;;
+			esac
+			if [ -n "$pct" ]; then
+				printf '%s %s\n' "$pct" "$muted"
+				return 0
+			fi
+		fi
+	fi
+
+	printf '50 unmuted\n'
+	return 0
+}
+
+do_vol_set() {
+	pct=$(clamp_int "${1:-50}" 0 100)
+	try_cmd wpctl set-volume @DEFAULT_AUDIO_SINK@ "${pct}%" ||
+	try_cmd pactl set-sink-volume @DEFAULT_SINK@ "${pct}%" ||
+	try_cmd pamixer --set-volume "$pct" ||
+	try_cmd amixer -q sset Master "${pct}%" || :
+}
+
+do_bright_get() {
+	if command -v brightnessctl >/dev/null 2>&1; then
+		out=$(brightnessctl -m 2>/dev/null | head -n 1 || true)
+		if [ -n "$out" ]; then
+			pct=$(printf '%s\n' "$out" | awk -F',' '{ gsub(/%/, "", $4); print $4 }')
+			case "$pct" in
+			''|*[!0-9]*) ;;
+			*)
+				printf '%d hw\n' "$pct"
+				return 0
+				;;
+			esac
+		fi
+	fi
+
+	for bl in /sys/class/backlight/*; do
+		[ -r "$bl/brightness" ] && [ -r "$bl/max_brightness" ] || continue
+		cur=$(cat "$bl/brightness" 2>/dev/null || echo "")
+		max=$(cat "$bl/max_brightness" 2>/dev/null || echo "")
+		case "$cur:$max" in
+		*[!0-9:]*|:*) continue ;;
+		esac
+		[ "$max" -gt 0 ] || continue
+		pct=$(((cur * 100 + max / 2) / max))
+		printf '%d hw\n' "$pct"
+		return 0
+	done
+
+	printf 'none\n'
+	return 1
+}
+
+do_bright_set() {
+	pct=$(clamp_int "${1:-50}" 5 100)
+	if command -v brightnessctl >/dev/null 2>&1; then
+		if brightnessctl -q set "${pct}%" >/dev/null 2>&1; then
+			return 0
+		fi
+	fi
+	for bl in /sys/class/backlight/*; do
+		[ -w "$bl/brightness" ] && [ -r "$bl/max_brightness" ] || continue
+		max=$(cat "$bl/max_brightness" 2>/dev/null || echo "")
+		case "$max" in
+		''|*[!0-9]*) continue ;;
+		esac
+		[ "$max" -gt 0 ] || continue
+		val=$(((max * pct + 50) / 100))
+		[ "$val" -lt 1 ] && val=1
+		[ "$val" -gt "$max" ] && val=$max
+		if printf '%d\n' "$val" >"$bl/brightness" 2>/dev/null; then
+			return 0
+		fi
+	done
 	return 1
 }
 
@@ -39,6 +190,22 @@ adjust_backlight_sysfs() {
 		printf '%d\n' "$next" >"$bl/brightness" 2>/dev/null || :
 		return 0
 	done
+	return 1
+}
+
+do_media_status() {
+	if command -v playerctl >/dev/null 2>&1; then
+		st=$(playerctl status 2>/dev/null | head -n 1 || true)
+		case "$st" in
+		Playing|Paused|Stopped)
+			artist=$(playerctl metadata artist 2>/dev/null | tr '\t\r\n' '   ' || true)
+			title=$(playerctl metadata title 2>/dev/null | tr '\t\r\n' '   ' || true)
+			printf '%s\t%s\t%s\n' "$st" "$artist" "$title"
+			return 0
+			;;
+		esac
+	fi
+	printf 'None\t\t\n'
 	return 0
 }
 
@@ -82,6 +249,12 @@ do_screenshot() {
 }
 
 case "$action" in
+vol-get)
+	do_vol_get
+	;;
+vol-set)
+	do_vol_set "$arg2"
+	;;
 vol-up)
 	try_cmd wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ ||
 	try_cmd pactl set-sink-volume @DEFAULT_SINK@ +5% ||
@@ -106,11 +279,29 @@ mic-mute)
 	try_cmd pamixer --default-source -t ||
 	try_cmd amixer -q sset Capture toggle || :
 	;;
+bright-get)
+	do_bright_get
+	;;
+bright-set)
+	do_bright_set "$arg2"
+	;;
 bright-up)
-	try_cmd brightnessctl -q set 5%+ || adjust_backlight_sysfs up
+	try_cmd brightnessctl -q set 5%+ || adjust_backlight_sysfs up || :
 	;;
 bright-down)
-	try_cmd brightnessctl -q set 5%- || adjust_backlight_sysfs down
+	try_cmd brightnessctl -q set 5%- || adjust_backlight_sysfs down || :
+	;;
+media-status)
+	do_media_status
+	;;
+media-play-pause|play-pause)
+	try_cmd playerctl play-pause || :
+	;;
+media-next|next)
+	try_cmd playerctl next || :
+	;;
+media-prev|prev)
+	try_cmd playerctl previous || :
 	;;
 screenshot)
 	do_screenshot full
@@ -125,8 +316,19 @@ lock)
 		exec slock
 	fi
 	;;
+-h|--help)
+	cat <<'EOF'
+Usage: curve-hotkey <action> [value]
+Actions:
+  vol-get | vol-set <0..100> | vol-up | vol-down | vol-mute | mic-mute
+  bright-get | bright-set <5..100> | bright-up | bright-down
+  media-status | media-play-pause | media-next | media-prev
+  screenshot | screenshot-region | lock
+EOF
+	exit 0
+	;;
 *)
-	echo "Usage: curve-hotkey {vol-up|vol-down|vol-mute|mic-mute|bright-up|bright-down|screenshot|screenshot-region|lock}" >&2
+	echo "Usage: curve-hotkey {vol-get|vol-set|vol-up|vol-down|vol-mute|mic-mute|bright-get|bright-set|bright-up|bright-down|media-status|media-play-pause|media-next|media-prev|screenshot|screenshot-region|lock}" >&2
 	exit 1
 	;;
 esac

@@ -55,6 +55,9 @@ fi
 
 runsvdir_pid=
 cleanup() {
+	if command -v curve-shell >/dev/null 2>&1; then
+		curve-shell --quit >/dev/null 2>&1 || :
+	fi
 	if [ -n "$runsvdir_pid" ] && kill -0 "$runsvdir_pid" 2>/dev/null; then
 		kill -TERM "$runsvdir_pid" 2>/dev/null || :
 		wait "$runsvdir_pid" 2>/dev/null || :
@@ -67,13 +70,21 @@ if command -v runsvdir-user >/dev/null 2>&1; then
 	runsvdir_pid=$!
 fi
 
+autostart=""
+if command -v mako >/dev/null 2>&1; then
+	autostart="${autostart}mako >/dev/null 2>&1 & "
+fi
+if command -v curve-shell >/dev/null 2>&1; then
+	autostart="${autostart}curve-shell --daemon >/dev/null 2>&1 & "
+fi
+
 rc=0
 if [ $# -gt 0 ]; then
 	curvewm "$@" || rc=$?
 elif [ -x /etc/curve-welcome.sh ]; then
-	curvewm -s "foot /etc/curve-welcome.sh" || rc=$?
+	curvewm -s "${autostart}exec foot /etc/curve-welcome.sh" || rc=$?
 else
-	curvewm -s "$TERMINAL" || rc=$?
+	curvewm -s "${autostart}exec $TERMINAL" || rc=$?
 fi
 
 cleanup

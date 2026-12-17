@@ -1,93 +1,51 @@
-.. SPDX-License-Identifier: 0BSD
-
-=======
 curvewm
 =======
 
-``curvewm`` provides the minimal desktop window managers and session launchers
-for Curve Linux under the 0BSD license, built on a permissive graphics stack
-without Cairo or GLib:
-
-* ``curvewm``: Wayland desktop compositor built on ``wlroots-0.18``,
-  ``pixman-1``, ``fcft``, and ``libxkbcommon``.
-* ``curvewm-x11``: companion XCB/X11 window manager built on ``libxcb``,
-  ``xcb-keysyms``, ``pixman-1``, and ``fcft`` for running on ``yserver`` or
-  any X11 display server.
-* ``startcurve`` and ``starty``: clean POSIX shell launchers for Curve Linux
-  Wayland (``curvewm``) and X11 (``yserver`` + ``curvewm-x11``) desktop
-  sessions.
+Permissive 0BSD Wayland desktop compositor (wlroots 0.18), companion XCB/X11
+window manager (curvewm-x11), and UNIX IPC control client (curvewm-ctl) for
+Curve Linux.
 
 Features
-========
+--------
 
-* Automatic Wayland renderer selection with ``pixman`` software fallback so
-  both hardware/virgl GLES2 and dumb-buffer KMS displays work reliably.
-* Integrated 28 px top status bar rendered via ``pixman`` and ``fcft`` showing
-  the distribution identifier, focused window title, keybinding hints, and UTC
-  clock.
-* Server-side window borders and ``fcft`` titlebars for Wayland
-  ``xdg_toplevel`` windows, plus ``wlr-layer-shell-v1`` support for launchers
-  such as ``fuzzel``.
-* Optional ``--yserver`` (``-y``) flag in ``curvewm`` launching ``yserver`` in
-  rootless Wayland mode (``yserver -displayfd N --rootless``) and exporting
-  ``DISPLAY`` automatically to child applications.
-* Companion ``curvewm-x11`` window manager matching ``curvewm``'s palette,
-  status bar, window borders, and keybindings for native ``yserver`` sessions
-  with ``st`` and ``dmenu``.
+- 10 workspaces (Alt+1..0 switch, Alt+Shift+1..0 move, scroll wheel on bar
+  workspace strip) with occupied bitmask, minimize, and fullscreen states.
+- Hybrid 3-mode layout engine shared across Wayland and X11:
+  * Master-Stack with 10px outer/inner gaps (1=100%, 2=57.5/42.5%,
+    3=59% master + 52.5/47.5% stack, 4=2x2 grid, 5+=master + stack)
+  * Gapless tiled mode (0px outer, 2px dividers)
+  * Free Floating mode
+- Frameless terminal rule (suppresses SSD titlebar on foot and st while keeping
+  a crisp 2px #EA8383 active focus border) and refined 36px matte SSD titlebars
+  for non-terminal windows with a 3px vertical coral focus bar, Pebble icon,
+  title, Maximize, and Close buttons.
+- 38px Kerno-style top bar rendered via pixman-1 + fcft in Matte Dark and
+  Daylight Paper themes (auto-hides if an external layer-shell top bar claims
+  an exclusive zone or via --no-bar): Curve logo pill, 5-dot scrollable
+  workspace strip, focused window pill, local date and clock pill, auto-hiding
+  MPRIS media pill, 2s non-blocking hardware telemetry pill (CPU/RAM/Disk/GPU/Net
+  with coral threshold alerts), quick settings status pill, and layout cycle
+  button.
+- Bundled 0BSD architectural concrete wallpaper at
+  /usr/share/backgrounds/curve/concrete.png rendered with configurable scrim
+  (auto-yields if external swaybg runs).
+- UNIX IPC sockets ($XDG_RUNTIME_DIR/curvewm.sock and curvewm-x11.sock) with
+  curvewm-ctl status, subscribe, workspace, layout, window, scrim, and theme
+  commands.
+- Hardware helper /usr/bin/curve-hotkey (volume, brightness, MPRIS media,
+  screenshots, screen lock), /usr/bin/curve-logout, startcurve, startcurve-x11,
+  lazy XWayland, rootless yserver, ext-idle-notify-v1, and
+  wlr-output-power-management-v1 (curve-dpms).
 
-Dependencies
-============
+Building and Testing
+--------------------
 
-* Wayland compositor (``curvewm``): ``wlroots-0.18`` (MIT),
-  ``wayland-server`` and ``wayland-protocols`` (MIT), ``pixman-1`` (MIT),
-  ``fcft`` (MIT), ``xkbcommon`` (MIT), ``libdrm`` (MIT).
-* X11 window manager (``curvewm-x11``): ``libxcb`` (MIT), ``xcb-keysyms``
-  (MIT), ``xkbcommon`` (MIT), ``pixman-1`` (MIT), ``fcft`` (MIT).
-
-Building
-========
-
-.. code-block:: sh
-
-   make
-   make DESTDIR=/path/to/pkg PREFIX=/usr install
-
-Usage
-=====
-
-.. code-block:: sh
-
-   curvewm [-s startup-command] [-y | --yserver]
-   curvewm-x11 [-s startup-command]
-   startcurve
-   starty
-
-Keybindings
-===========
-
-* ``Alt+Enter``: launch terminal (``$TERMINAL``; ``foot`` on Wayland, ``st``
-  on X11)
-* ``Alt+D``: launch application menu (``$MENU``; ``fuzzel`` on Wayland,
-  ``dmenu_run`` on X11)
-* ``Alt+Q``: close focused window
-* ``Alt+F``: toggle maximize on focused window
-* ``Alt+Tab``: cycle focus to the next window
-* ``Alt+Shift+E``: exit compositor / window manager
-* ``Alt+LeftClick`` (or Wayland titlebar drag): move window
-* ``Alt+RightClick``: resize window
-
-References
-==========
-
-``curvewm`` and ``curvewm-x11`` were written from scratch against the public
-Wayland and X11/XCB protocol specifications, ``wlroots`` 0.18 headers and its
-CC0-1.0 ``tinywl`` reference example, and the MIT ``fcft``, ``pixman``,
-``libxcb``, and ``libxkbcommon`` headers. The bundled
-``protocols/wlr-layer-shell-unstable-v1.xml`` protocol specification is
-copyright 2017 Drew DeVault under the MIT license.
+  bmake all
+  bmake check
+  bmake DESTDIR=/path/to/stage PREFIX=/usr install
 
 License
-=======
+-------
 
-``curvewm`` source code, scripts, build files, and documentation are licensed
-under the Zero-Clause BSD (``0BSD``) license; see ``COPYING``.
+0BSD (see COPYING). Bundled protocol XML files under protocols/ carry their
+upstream MIT notices.

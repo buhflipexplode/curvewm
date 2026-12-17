@@ -1,31 +1,34 @@
 .\" SPDX-License-Identifier: 0BSD
-.Dd October 10, 2025
+.Dd December 17, 2026
 .Dt CURVEWM-X11 1
 .Os
 .Sh NAME
 .Nm curvewm-x11
-.Nd minimal XCB/X11 window manager for Curve Linux and yserver
+.Nd XCB/X11 hybrid window manager for Curve Linux and yserver
 .Sh SYNOPSIS
 .Nm
 .Op Fl s Ar command
+.Op Fl -no-bar
 .Op Fl h
 .Sh DESCRIPTION
 .Nm
 is the companion X11 window manager for Curve Linux, designed to run on
 .Sy yserver
-or any X11 display server.
-It provides a Curve Linux desktop background, a 28-pixel top status bar
-rendered with
-.Sy pixman
-and
-.Sy fcft
-including a clickable
-.Ic Logout
-button that invokes
-.Ic curve-logout ,
-active/inactive window borders, click-to-focus, interactive move and resize,
-and keybindings matching
+or any X11 display server with visual and functional parity to
 .Ic curvewm .
+It provides 10 workspaces, a 3-mode hybrid layout engine
+.Pq Master-Stack, Gapless, Floating ,
+a bundled architectural concrete root wallpaper with matte dark scrim,
+a 38-pixel Kerno-style top bar with Pebble icons and live system telemetry,
+frameless terminals for
+.Ic st
+and
+.Ic foot ,
+36-pixel matte server-side titlebars for non-terminal X11 clients,
+and a UNIX IPC control socket
+.Pq Pa $XDG_RUNTIME_DIR/curvewm-x11.sock
+controlled via
+.Ic curvewm-ctl .
 .Sh OPTIONS
 .Bl -tag -width Ds
 .It Fl s Ar command
@@ -35,75 +38,68 @@ through
 .Pa /bin/sh Fl c
 after connecting to
 .Ev DISPLAY
-and claiming window management on the root window.
+and binding the IPC socket.
+.It Fl -no-bar
+Disable the built-in 38-pixel top status bar.
 .It Fl h
 Print a brief usage summary and exit.
 .El
 .Sh KEYBINDINGS
-.Bl -tag -width "Alt+Shift+E"
-.It Ic Alt+Enter
-Spawn the terminal emulator configured by
+.Bl -tag -width "Alt+Shift+Return"
+.It Ic Alt+1..0 , Alt+Shift+1..0
+Switch workspace or move the focused window to workspace 1 through 10.
+.It Ic Alt+T
+Cycle layout mode: Master-Stack, Gapless, Floating.
+.It Ic Alt+H , Alt+L
+Adjust the master split ratio.
+.It Ic Alt+J , Alt+K , Alt+Tab
+Cycle focus across visible windows.
+.It Ic Alt+Shift+Return
+Promote the focused window to the master slot.
+.It Ic Alt+Return
+Spawn the terminal configured by
 .Ev TERMINAL
-(defaults to
-.Ic st ) .
-.It Ic Alt+D
-Spawn the launcher menu configured by
-.Ev MENU
-(defaults to
-.Ic dmenu_run ) .
+.Pq defaults to Ic st .
+.It Ic Alt+Space , Alt+D , Ctrl+K
+Open
+.Ic curve-palette
+.Pq falling back to Ev MENU No or Ic dmenu_run .
+.It Ic Alt+M , Alt+S
+Open the application menu or quick settings via
+.Ic curve-shell .
+.It Ic Alt+F , Alt+Shift+F
+Toggle maximize or fullscreen on the focused window.
 .It Ic Alt+Q
 Close the focused window using
 .Dv WM_DELETE_WINDOW .
-.It Ic Alt+F
-Toggle maximization on the focused window.
-.It Ic Alt+Tab
-Cycle focus to the next managed window.
-.It Ic Alt+Shift+L
-Lock the session via
-.Pa /usr/lib/curvewm/curve-hotkey .
-.It Ic Alt+Shift+E
-Exit
+.It Ic Alt+Shift+L , Alt+Shift+E
+Lock the session or exit
 .Nm
 cleanly.
-.It Ic Print , Shift+Print
-Capture a full-screen or region screenshot to
-.Pa ~/Pictures/Screenshots .
-.It Ic XF86Audio* , XF86MonBrightness*
-Adjust audio volume, mute state, and display backlight brightness.
-.It Ic Alt+LeftClick
-Move the window under the pointer interactively.
-.It Ic Alt+RightClick
-Resize the window under the pointer interactively.
 .El
 .Sh ENVIRONMENT
-.Bl -tag -width "CURVEWM_FONT"
+.Bl -tag -width "CURVEWM_WALLPAPER"
 .It Ev DISPLAY
-X11 display server address (for example
-.Dq :0 ) .
+X11 display server address.
 .It Ev TERMINAL
-Command executed by
-.Ic Alt+Enter .
-Defaults to
-.Dq st .
+Terminal emulator command
+.Pq defaults to Dq st .
 .It Ev MENU
-Command executed by
-.Ic Alt+D .
+Fallback menu command
+.Pq defaults to Dq dmenu_run .
+.It Ev CURVEWM_WALLPAPER
+Path to an alternate PNG wallpaper.
 Defaults to
-.Dq dmenu_run .
-.It Ev CURVEWM_FONT
-Fontconfig pattern for status bar text rendering.
-Defaults to
-.Dq monospace:size=10 .
+.Pa /usr/share/backgrounds/curve/concrete.png .
 .El
 .Sh EXIT STATUS
 .Ex -std
 .Sh SEE ALSO
-.Ic curvewm ,
+.Ic curve-hotkey ,
 .Ic curve-logout ,
-.Ic startcurve ,
-.Ic starty ,
-.Ic yserver ,
-.Ic st ,
-.Ic dmenu
+.Ic curvewm ,
+.Ic curvewm-ctl ,
+.Ic startcurve-x11 ,
+.Ic yserver
 .Sh AUTHORS
 .An buhflipexplode Aq Mt buhflipexplode@proton.me

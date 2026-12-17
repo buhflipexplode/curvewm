@@ -1,5 +1,9 @@
 curvewm
 curvewm-x11
+curvewm-ctl
+curve-dpms
 yserver-wrap
+test-curvewm
 *-protocol.h
+*-protocol.c
 *.o

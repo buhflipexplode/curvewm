@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: 0BSD
 #
 # startcurve-x11 - Launch the Curve Linux X11 desktop session (curvewm-x11)
-# with XDG_RUNTIME_DIR, D-Bus session bus, and runsvdir-user parity.
+# with XDG_RUNTIME_DIR, D-Bus session bus, curve-shell daemon, and runsvdir-user parity.
 set -eu
 
 uid=$(id -u)
@@ -60,6 +60,9 @@ fi
 
 runsvdir_pid=
 cleanup() {
+	if command -v curve-shell >/dev/null 2>&1; then
+		curve-shell --quit >/dev/null 2>&1 || :
+	fi
 	if [ -n "$runsvdir_pid" ] && kill -0 "$runsvdir_pid" 2>/dev/null; then
 		kill -TERM "$runsvdir_pid" 2>/dev/null || :
 		wait "$runsvdir_pid" 2>/dev/null || :
@@ -72,13 +75,18 @@ if command -v runsvdir-user >/dev/null 2>&1; then
 	runsvdir_pid=$!
 fi
 
+autostart=""
+if command -v curve-shell >/dev/null 2>&1; then
+	autostart="curve-shell --daemon >/dev/null 2>&1 & "
+fi
+
 rc=0
 if [ $# -gt 0 ]; then
 	curvewm-x11 "$@" || rc=$?
 elif [ -x /etc/curve-welcome.sh ]; then
-	curvewm-x11 -s "$TERMINAL -e /etc/curve-welcome.sh" || rc=$?
+	curvewm-x11 -s "${autostart}exec $TERMINAL -e /etc/curve-welcome.sh" || rc=$?
 else
-	curvewm-x11 -s "$TERMINAL" || rc=$?
+	curvewm-x11 -s "${autostart}exec $TERMINAL" || rc=$?
 fi
 
 cleanup

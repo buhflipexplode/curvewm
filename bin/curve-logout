@@ -46,10 +46,12 @@ do_logout() {
 }
 
 do_lock() {
-	if [ -x /usr/lib/curvewm/curve-hotkey ]; then
+	if [ -x /usr/bin/curve-hotkey ]; then
+		exec /usr/bin/curve-hotkey lock
+	elif [ -x /usr/lib/curvewm/curve-hotkey ]; then
 		exec /usr/lib/curvewm/curve-hotkey lock
 	fi
-	echo "curve-logout: /usr/lib/curvewm/curve-hotkey not found" >&2
+	echo "curve-logout: curve-hotkey not found" >&2
 	exit 1
 }
 

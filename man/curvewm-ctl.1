@@ -1,0 +1,72 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd December 17, 2026
+.Dt CURVEWM-CTL 1
+.Os
+.Sh NAME
+.Nm curvewm-ctl
+.Nd IPC control client for curvewm and curvewm-x11
+.Sh SYNOPSIS
+.Nm
+.Op Fl s Ar socket
+.Ar command
+.Op Ar arg ...
+.Sh DESCRIPTION
+.Nm
+sends queries and commands to a running
+.Ic curvewm
+or
+.Ic curvewm-x11
+instance over its UNIX domain control socket
+.Pq Pa $XDG_RUNTIME_DIR/curvewm.sock No or Pa $XDG_RUNTIME_DIR/curvewm-x11.sock .
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl s Ar socket
+Connect explicitly to
+.Ar socket
+instead of auto-detecting from
+.Ev CURVEWM_SOCK ,
+.Ev WAYLAND_DISPLAY ,
+and
+.Ev DISPLAY .
+.It Fl h , Fl -help
+Print usage information and exit.
+.El
+.Sh COMMANDS
+.Bl -tag -width "fullscreen [toggle|on|off]"
+.It Ic status Op Fl -json | Fl -kv
+Print current workspace, occupied bitmask, layout mode, theme, scrim opacity,
+focused window metadata, and running application list as key=value lines or
+single-line JSON.
+.It Ic subscribe
+Stream one single-line JSON status snapshot immediately and on every subsequent
+state change until disconnected.
+.It Ic ws Ar 1..10 | next | prev
+Switch active workspace.
+.It Ic move-ws Ar 1..10 | next | prev
+Move the focused window to another workspace.
+.It Ic layout Ar master-stack | gapless | floating | cycle
+Set or cycle the active tiling/floating layout mode.
+.It Ic focus Ar next | prev | master | id N | app name
+Change window focus or promote the focused window to master.
+.It Ic maximize Op Cm toggle | on | off
+Toggle or set maximization on the focused window.
+.It Ic minimize Op Cm toggle | on | off
+Minimize the focused window or restore a minimized window.
+.It Ic fullscreen Op Cm toggle | on | off
+Toggle or set fullscreen mode on the focused window.
+.It Ic close
+Request that the focused window close.
+.It Ic float-resize
+Toggle floating state on the focused window.
+.It Ic scrim Ar 0..100
+Adjust the desktop wallpaper scrim opacity percentage.
+.It Ic theme Ar dark | light | toggle
+Switch between Matte Dark and Daylight Paper shell themes.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Ic curvewm ,
+.Ic curvewm-x11
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me
