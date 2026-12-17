@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * test_curvewm.c - Unit and integration tests for curvewm 0.2.1 shared modules
- * (ui_draw multi-format picture wallpapers, sys_telemetry, layout, bar_render,
- * ipc_proto multi-monitor/brightness/wallpaper status, curve-brightness, and
- * curve-power-ctl).
+ * test_curvewm.c - Unit and integration tests for curvewm 0.2.2 shared modules
+ * (ui_draw 4-color semantic palettes & picture wallpapers, sys_telemetry, layout,
+ * bar_render 4-color icon rules, ipc_proto, curve-brightness, and curve-power-ctl
+ * S3 wakeup sanitizer).
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -129,10 +129,17 @@ static void test_palette_and_wallpapers(void) {
 	CHECK(dk->bg_window == 0xff181416u);
 	CHECK(dk->bg_surface == 0xff211b1eu);
 	CHECK(dk->border == 0xff32282bu);
+	CHECK(dk->text_primary == 0xfff5eceeu);
+	CHECK(dk->text_secondary == 0xff9e8e93u);
+	CHECK(dk->text_muted == 0xff6e5e63u);
 	CHECK(dk->accent == 0xffea8383u);
 	CHECK(dk->text_on_accent == 0xff181416u);
 	CHECK(lt->bg_window == 0xffffffffu);
 	CHECK(lt->text_primary == 0xff181416u);
+	CHECK(lt->text_secondary == 0xff5e5055u);
+	CHECK(lt->text_muted == 0xff8c7d82u);
+	CHECK(lt->accent == 0xffc85656u);
+	CHECK(lt->text_on_accent == 0xffffffffu);
 
 	uint32_t buf[64 * 64];
 	ui_clear_premul(buf, 64, 64, dk->bg_window);
@@ -286,6 +293,56 @@ static void test_telemetry_parsers(void) {
 	CHECK(vol == 72 && muted == true);
 }
 
+static bool rect_has_pink_accent(const uint32_t *pixels, int w, int h,
+		struct curve_rect r, bool is_light) {
+	int x0 = r.x < 0 ? 0 : r.x;
+	int y0 = r.y < 0 ? 0 : r.y;
+	int x1 = (r.x + r.w) > w ? w : (r.x + r.w);
+	int y1 = (r.y + r.h) > h ? h : (r.y + r.h);
+	for (int y = y0; y < y1; y++) {
+		for (int x = x0; x < x1; x++) {
+			uint32_t px = pixels[(size_t)y * (size_t)w + (size_t)x];
+			uint32_t a = (px >> 24) & 0xffu;
+			uint32_t cr = (px >> 16) & 0xffu;
+			uint32_t cg = (px >> 8) & 0xffu;
+			uint32_t cb = px & 0xffu;
+			if (a > 0 && a < 255) {
+				cr = (cr * 255u) / a;
+				cg = (cg * 255u) / a;
+				cb = (cb * 255u) / a;
+			}
+			/* Pink #EA8383 (234,131,131) in Dark or #C85656 (200,86,86) in Light has R - G >= 45 */
+			if (!is_light && cr >= 170 && cr > cg + 45 && cr > cb + 45) return true;
+			if (is_light && cr >= 150 && cg <= 140 && cr > cg + 45 && cr > cb + 45) return true;
+		}
+	}
+	return false;
+}
+
+static bool rect_has_bright_white(const uint32_t *pixels, int w, int h, struct curve_rect r) {
+	int x0 = r.x < 0 ? 0 : r.x;
+	int y0 = r.y < 0 ? 0 : r.y;
+	int x1 = (r.x + r.w) > w ? w : (r.x + r.w);
+	int y1 = (r.y + r.h) > h ? h : (r.y + r.h);
+	for (int y = y0; y < y1; y++) {
+		for (int x = x0; x < x1; x++) {
+			uint32_t px = pixels[(size_t)y * (size_t)w + (size_t)x];
+			uint32_t a = (px >> 24) & 0xffu;
+			uint32_t cr = (px >> 16) & 0xffu;
+			uint32_t cg = (px >> 8) & 0xffu;
+			uint32_t cb = px & 0xffu;
+			if (a > 0 && a < 255) {
+				cr = (cr * 255u) / a;
+				cg = (cg * 255u) / a;
+				cb = (cb * 255u) / a;
+			}
+			/* #F5ECEE (245,236,238) vs #9E8E93 (158,142,147) / #6E5E63 (110,94,99) */
+			if (cr >= 210 && cg >= 200 && cb >= 200) return true;
+		}
+	}
+	return false;
+}
+
 static void test_bar_rendering(const char *proof_dir) {
 	struct curve_fonts fonts;
 	ui_fonts_init(&fonts);
@@ -293,19 +350,22 @@ static void test_bar_rendering(const char *proof_dir) {
 	struct curve_telemetry_data td;
 	memset(&td, 0, sizeof(td));
 	td.cpu_pct = 24;
-	td.ram_pct = 42;
+	td.ram_pct = 62; /* < 80% must NOT trigger pink alert! */
 	td.disk_pct = 38;
+	td.gpu_avail = true;
+	td.gpu_pct = 18;
 	td.net_rx_mbs = 1.4;
 	td.net_tx_mbs = 0.3;
 	td.net_kind = CURVE_NET_WIFI;
 	td.vol_pct = 68;
+	td.vol_muted = false;
 	td.media_state = CURVE_MEDIA_PLAYING;
 	snprintf(td.media_artist, sizeof(td.media_artist), "Nils Frahm");
 	snprintf(td.media_title, sizeof(td.media_title), "Says");
 
 	struct curve_bar_state st;
 	memset(&st, 0, sizeof(st));
-	st.is_wayland = true;
+	st.is_wayland = false; /* opaque X11/Wayland bar background for crisp pixel checks */
 	st.theme = CURVE_THEME_DARK;
 	st.active_ws = 2;
 	st.ws_scroll = 1;
@@ -317,9 +377,12 @@ static void test_bar_rendering(const char *proof_dir) {
 	st.telemetry = &td;
 
 	int w = 1280, h = CURVE_BAR_HEIGHT;
-	uint32_t *pixels = calloc((size_t)w * (size_t)h, 4);
+	uint32_t *pix_dk_act = calloc((size_t)w * (size_t)h, 4);
+	uint32_t *pix_dk_mut = calloc((size_t)w * (size_t)h, 4);
+	uint32_t *pix_lt_act = calloc((size_t)w * (size_t)h, 4);
+	uint32_t *pix_lt_mut = calloc((size_t)w * (size_t)h, 4);
 	struct curve_bar_hitboxes hits;
-	bar_render(pixels, w, h, &fonts, &st, &hits);
+	bar_render(pix_dk_act, w, h, &fonts, &st, &hits);
 
 	int ws = 0;
 	CHECK(hits.app_menu.w > 40);
@@ -342,14 +405,118 @@ static void test_bar_rendering(const char *proof_dir) {
 	CHECK(hits.telemetry.x + hits.telemetry.w < hits.quick_settings.x);
 	CHECK(hits.quick_settings.x + hits.quick_settings.w < hits.layout_btn.x);
 
+	/* Strict 4-Color Semantic Icon Accent assertions (Dark Active):
+	 * PINK only on Curve logo, active workspace dot, playing media, and active tiled layout button!
+	 * ZERO pink on focused window pill, date/clock pill, normal telemetry (<80%), or system tray! */
+	if (fonts.icon && fonts.ui) {
+		CHECK(rect_has_pink_accent(pix_dk_act, w, h, hits.app_menu, false));
+		CHECK(rect_has_pink_accent(pix_dk_act, w, h, hits.ws_dots[1], false));
+		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.ws_dots[0], false));
+		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.ws_dots[3], false));
+		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.window_menu, false));
+		CHECK(rect_has_bright_white(pix_dk_act, w, h, hits.window_menu));
+		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.clock, false));
+		CHECK(rect_has_bright_white(pix_dk_act, w, h, hits.clock));
+		CHECK(rect_has_pink_accent(pix_dk_act, w, h, hits.media_pill, false));
+		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.telemetry, false));
+		CHECK(rect_has_bright_white(pix_dk_act, w, h, hits.telemetry));
+		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.quick_settings, false));
+		CHECK(rect_has_bright_white(pix_dk_act, w, h, hits.quick_settings));
+		CHECK(rect_has_pink_accent(pix_dk_act, w, h, hits.layout_btn, false));
+	}
+
+	/* Light Active state */
+	st.theme = CURVE_THEME_LIGHT;
+	struct curve_bar_hitboxes hits_lt_act;
+	bar_render(pix_lt_act, w, h, &fonts, &st, &hits_lt_act);
+	if (fonts.icon && fonts.ui) {
+		CHECK(rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.app_menu, true));
+		CHECK(rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.ws_dots[1], true));
+		CHECK(!rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.window_menu, true));
+		CHECK(!rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.clock, true));
+		CHECK(!rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.telemetry, true));
+		CHECK(!rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.quick_settings, true));
+		CHECK(rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.layout_btn, true));
+	}
+
+	/* Dark Muted + Disconnected + Desktop + Floating + >=80% Telemetry Alert state */
+	st.theme = CURVE_THEME_DARK;
+	st.has_focused = false;
+	st.focused_app = NULL;
+	st.focused_title = NULL;
+	st.layout = CURVE_LAYOUT_FLOATING;
+	td.net_kind = CURVE_NET_NONE;
+	td.vol_muted = true;
+	td.media_state = CURVE_MEDIA_PAUSED;
+	td.cpu_pct = 86; /* >= 80% high-load alert -> PINK */
+	struct curve_bar_hitboxes hits_dk_mut;
+	bar_render(pix_dk_mut, w, h, &fonts, &st, &hits_dk_mut);
+	if (fonts.icon && fonts.ui) {
+		/* Desktop pill, muted/disconnected tray, paused media icon, and floating layout = GREY (no pink, no bright white on tray/desktop/layout) */
+		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.window_menu, false));
+		CHECK(!rect_has_bright_white(pix_dk_mut, w, h, hits_dk_mut.window_menu));
+		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.quick_settings, false));
+		CHECK(!rect_has_bright_white(pix_dk_mut, w, h, hits_dk_mut.quick_settings));
+		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.layout_btn, false));
+		CHECK(!rect_has_bright_white(pix_dk_mut, w, h, hits_dk_mut.layout_btn));
+		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.media_pill, false));
+		/* CPU >= 80% triggers pink telemetry alert */
+		CHECK(rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.telemetry, false));
+	}
+
+	/* Light Muted + Disconnected + Desktop + Floating + >=80% Telemetry Alert state */
+	st.theme = CURVE_THEME_LIGHT;
+	struct curve_bar_hitboxes hits_lt_mut;
+	bar_render(pix_lt_mut, w, h, &fonts, &st, &hits_lt_mut);
+	if (fonts.icon && fonts.ui) {
+		CHECK(!rect_has_pink_accent(pix_lt_mut, w, h, hits_lt_mut.window_menu, true));
+		CHECK(!rect_has_pink_accent(pix_lt_mut, w, h, hits_lt_mut.quick_settings, true));
+		CHECK(!rect_has_pink_accent(pix_lt_mut, w, h, hits_lt_mut.layout_btn, true));
+		CHECK(rect_has_pink_accent(pix_lt_mut, w, h, hits_lt_mut.telemetry, true));
+	}
+
 	if (proof_dir) {
 		mkdir(proof_dir, 0755);
 		char p[256];
 		snprintf(p, sizeof(p), "%s/bar-dark.png", proof_dir);
-		CHECK(write_argb_png(p, w, h, pixels));
+		CHECK(write_argb_png(p, w, h, pix_dk_act));
+		snprintf(p, sizeof(p), "%s/bar-dark-muted.png", proof_dir);
+		CHECK(write_argb_png(p, w, h, pix_dk_mut));
+		snprintf(p, sizeof(p), "%s/bar-light.png", proof_dir);
+		CHECK(write_argb_png(p, w, h, pix_lt_act));
+		snprintf(p, sizeof(p), "%s/bar-light-muted.png", proof_dir);
+		CHECK(write_argb_png(p, w, h, pix_lt_mut));
+
+		/* Composite 4-row showcase sheet (1280 x 260) */
+		int sh_h = 260;
+		uint32_t *sheet = calloc((size_t)w * (size_t)sh_h, 4);
+		ui_clear_premul(sheet, w, sh_h, 0xff120f11u);
+		pixman_image_t *sdst = pixman_image_create_bits(PIXMAN_a8r8g8b8, w, sh_h, sheet, w * 4);
+		const char *labels[4] = {
+			"1. Matte Dark (Connected Wi-Fi + Unmuted Vol + Focused foot + Tiled Master-Stack + Playing Media)",
+			"2. Matte Dark (Disconnected + Muted Vol + Desktop Unfocused + Floating Off + 86% CPU High-Load Alert)",
+			"3. Daylight Paper Light (Connected Wi-Fi + Unmuted Vol + Focused foot + Tiled Master-Stack + Playing Media)",
+			"4. Daylight Paper Light (Disconnected + Muted Vol + Desktop Unfocused + Floating Off + 86% CPU High-Load Alert)"
+		};
+		const uint32_t *rows_px[4] = { pix_dk_act, pix_dk_mut, pix_lt_act, pix_lt_mut };
+		for (int r = 0; r < 4; r++) {
+			int y_lbl = 16 + r * 62;
+			int y_bar = 22 + r * 62;
+			if (sdst && fonts.ui_bold) {
+				ui_draw_text(sdst, fonts.ui_bold, labels[r], 12, y_lbl, w - 12, 0xfff5eceeu);
+			}
+			memcpy(sheet + (size_t)y_bar * (size_t)w, rows_px[r], (size_t)w * (size_t)h * 4);
+		}
+		if (sdst) pixman_image_unref(sdst);
+		snprintf(p, sizeof(p), "%s/bar-4color-showcase.png", proof_dir);
+		CHECK(write_argb_png(p, w, sh_h, sheet));
+		free(sheet);
 	}
 
-	free(pixels);
+	free(pix_dk_act);
+	free(pix_dk_mut);
+	free(pix_lt_act);
+	free(pix_lt_mut);
 	ui_fonts_fini(&fonts);
 }
 
@@ -473,6 +640,201 @@ static void test_brightness_and_power_helpers(void) {
 	CHECK(system(cmd) == 0);
 }
 
+static void write_mock_file(const char *path, const char *text) {
+	FILE *f = fopen(path, "w");
+	CHECK(f != NULL);
+	CHECK(fputs(text, f) >= 0);
+	CHECK(fclose(f) == 0);
+}
+
+static void assert_mock_line(const char *path, const char *expected) {
+	FILE *f = fopen(path, "r");
+	CHECK(f != NULL);
+	char buf[128] = {0};
+	CHECK(fgets(buf, sizeof(buf), f) != NULL);
+	fclose(f);
+	char *nl = strpbrk(buf, "\r\n");
+	if (nl) *nl = '\0';
+	CHECK(strcmp(buf, expected) == 0);
+}
+
+/* Replicate exact AMD Ryzen 7 5700X + B550 + RTX 3080 Ti + 2.4G Wireless Receiver + USB Keyboard S3 topology */
+static void test_suspend_wakeup_sanitizer(void) {
+	if (access("./curve-power-ctl", X_OK) != 0) {
+		return;
+	}
+	char tmp_tmpl[] = "/tmp/curvewm-s3-XXXXXX";
+	char *tdir = mkdtemp(tmp_tmpl);
+	CHECK(tdir != NULL);
+
+	char cmd[2048];
+	snprintf(cmd, sizeof(cmd),
+		"mkdir -p "
+		"'%s/devices/0000:00:01.1/power' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/power' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/power' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-1/power' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-1/1-1:1.0' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-1/1-1:1.1' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-7/power' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-7/1-7:1.0' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-7/1-7:1.1' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-9/power' "
+		"'%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-9/1-9:1.0' "
+		"'%s/devices/0000:00:03.1/power' "
+		"'%s/devices/0000:00:07.1/power' "
+		"'%s/devices/0000:00:08.1/0000:09:00.3/power' "
+		"'%s/devices/0000:00:08.1/0000:09:00.3/usb3/power' "
+		"'%s/devices/0000:03:04.0/power' "
+		"'%s/devices/0000:03:08.0/power' "
+		"'%s/devices/0000:03:09.0/power' "
+		"'%s/pci' '%s/usb'",
+		tdir, tdir, tdir, tdir, tdir, tdir, tdir, tdir, tdir, tdir,
+		tdir, tdir, tdir, tdir, tdir, tdir, tdir, tdir, tdir, tdir);
+	CHECK(system(cmd) == 0);
+
+	/* Populate PCI classes + initial enabled wakeup states */
+	const struct { const char *rel; const char *bdf; const char *cls; } pcis[] = {
+		{ "0000:00:01.1", "0000:00:01.1", "0x060400\n" },
+		{ "0000:00:01.2/0000:02:00.0", "0000:02:00.0", "0x0c0330\n" },
+		{ "0000:00:03.1", "0000:00:03.1", "0x060400\n" },
+		{ "0000:00:07.1", "0000:00:07.1", "0x060400\n" },
+		{ "0000:00:08.1", "0000:00:08.1", "0x060400\n" },
+		{ "0000:00:08.1/0000:09:00.3", "0000:09:00.3", "0x0c0330\n" },
+		{ "0000:03:04.0", "0000:03:04.0", "0x060400\n" },
+		{ "0000:03:08.0", "0000:03:08.0", "0x060400\n" },
+		{ "0000:03:09.0", "0000:03:09.0", "0x060400\n" },
+	};
+	char p1[512], p2[512];
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:08.1/power", tdir);
+	mkdir(p1, 0755);
+	for (size_t i = 0; i < sizeof(pcis) / sizeof(pcis[0]); i++) {
+		snprintf(p1, sizeof(p1), "%s/devices/%s/class", tdir, pcis[i].rel);
+		write_mock_file(p1, pcis[i].cls);
+		snprintf(p1, sizeof(p1), "%s/devices/%s/power/wakeup", tdir, pcis[i].rel);
+		write_mock_file(p1, "enabled\n");
+		snprintf(p1, sizeof(p1), "%s/devices/%s", tdir, pcis[i].rel);
+		snprintf(p2, sizeof(p2), "%s/pci/%s", tdir, pcis[i].bdf);
+		CHECK(symlink(p1, p2) == 0);
+	}
+
+	/* 1-1: Pure wired USB Keyboard (03/01/01 + 03/00/00, NO mouse interface) */
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-1", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/1-1", tdir);
+	CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bDeviceClass", p1); write_mock_file(p2, "00\n");
+	snprintf(p2, sizeof(p2), "%s/product", p1); write_mock_file(p2, "USB Keyboard\n");
+	snprintf(p2, sizeof(p2), "%s/power/wakeup", p1); write_mock_file(p2, "enabled\n");
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-1/1-1:1.0", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/1-1:1.0", tdir); CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bInterfaceClass", p1); write_mock_file(p2, "03\n");
+	snprintf(p2, sizeof(p2), "%s/bInterfaceSubClass", p1); write_mock_file(p2, "01\n");
+	snprintf(p2, sizeof(p2), "%s/bInterfaceProtocol", p1); write_mock_file(p2, "01\n");
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-1/1-1:1.1", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/1-1:1.1", tdir); CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bInterfaceClass", p1); write_mock_file(p2, "03\n");
+	snprintf(p2, sizeof(p2), "%s/bInterfaceSubClass", p1); write_mock_file(p2, "00\n");
+	snprintf(p2, sizeof(p2), "%s/bInterfaceProtocol", p1); write_mock_file(p2, "00\n");
+
+	/* 1-7: 2.4G Wireless Receiver (combo kbd 03/01/01 + mouse 03/01/02 -> MUST disable!) */
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-7", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/1-7", tdir); CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bDeviceClass", p1); write_mock_file(p2, "00\n");
+	snprintf(p2, sizeof(p2), "%s/product", p1); write_mock_file(p2, "2.4G Wireless Receiver\n");
+	snprintf(p2, sizeof(p2), "%s/power/wakeup", p1); write_mock_file(p2, "enabled\n");
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-7/1-7:1.0", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/1-7:1.0", tdir); CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bInterfaceClass", p1); write_mock_file(p2, "03\n");
+	snprintf(p2, sizeof(p2), "%s/bInterfaceSubClass", p1); write_mock_file(p2, "01\n");
+	snprintf(p2, sizeof(p2), "%s/bInterfaceProtocol", p1); write_mock_file(p2, "01\n");
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-7/1-7:1.1", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/1-7:1.1", tdir); CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bInterfaceClass", p1); write_mock_file(p2, "03\n");
+	snprintf(p2, sizeof(p2), "%s/bInterfaceSubClass", p1); write_mock_file(p2, "01\n");
+	snprintf(p2, sizeof(p2), "%s/bInterfaceProtocol", p1); write_mock_file(p2, "02\n");
+
+	/* 1-9: Bluetooth Radio (class e0 -> MUST disable!) & usb1/usb3 hubs (class 09 -> MUST disable!) */
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:01.2/0000:02:00.0/usb1/1-9", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/1-9", tdir); CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bDeviceClass", p1); write_mock_file(p2, "e0\n");
+	snprintf(p2, sizeof(p2), "%s/product", p1); write_mock_file(p2, "Bluetooth Radio\n");
+	snprintf(p2, sizeof(p2), "%s/power/wakeup", p1); write_mock_file(p2, "enabled\n");
+
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:01.2/0000:02:00.0/usb1", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/usb1", tdir); CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bDeviceClass", p1); write_mock_file(p2, "09\n");
+	snprintf(p2, sizeof(p2), "%s/power/wakeup", p1); write_mock_file(p2, "enabled\n");
+
+	snprintf(p1, sizeof(p1), "%s/devices/0000:00:08.1/0000:09:00.3/usb3", tdir);
+	snprintf(p2, sizeof(p2), "%s/usb/usb3", tdir); CHECK(symlink(p1, p2) == 0);
+	snprintf(p2, sizeof(p2), "%s/bDeviceClass", p1); write_mock_file(p2, "09\n");
+	snprintf(p2, sizeof(p2), "%s/power/wakeup", p1); write_mock_file(p2, "enabled\n");
+
+	char acpi_file[512], log_file[512];
+	snprintf(acpi_file, sizeof(acpi_file), "%s/acpi_wakeup", tdir);
+	snprintf(log_file, sizeof(log_file), "%s/toggled.log", tdir);
+	write_mock_file(acpi_file,
+		"Device\tS-state\t  Status   Sysfs node\n"
+		"PWRB\t  S4\t*enabled\n"
+		"SLPB\t  S3\t*enabled\n"
+		"GP12\t  S4\t*enabled   pci:0000:00:07.1\n"
+		"GP13\t  S4\t*enabled   pci:0000:00:08.1\n"
+		"XHC0\t  S4\t*enabled   pci:0000:09:00.3\n"
+		"GPP0\t  S4\t*enabled   pci:0000:00:01.1\n"
+		"GPP8\t  S4\t*enabled   pci:0000:00:03.1\n"
+		"PTXH\t  S4\t*enabled   pci:0000:02:00.0\n"
+		"PT24\t  S4\t*enabled   pci:0000:03:04.0\n"
+		"PT28\t  S4\t*enabled   pci:0000:03:08.0\n"
+		"PT29\t  S4\t*enabled   pci:0000:03:09.0\n");
+
+	snprintf(cmd, sizeof(cmd),
+		"CURVE_PM_DRYRUN=1 CURVE_USB_SYSFS='%s/usb' CURVE_PCI_SYSFS='%s/pci' "
+		"CURVE_ACPI_WAKEUP='%s' CURVE_ACPI_TOGGLE_LOG='%s' ./curve-power-ctl suspend",
+		tdir, tdir, acpi_file, log_file);
+	CHECK(system(cmd) == 0);
+
+	/* Only pure USB keyboard 1-1 stays enabled; 1-7 receiver, 1-9 BT, usb1/usb3 hubs disabled */
+	snprintf(p1, sizeof(p1), "%s/usb/1-1/power/wakeup", tdir); assert_mock_line(p1, "enabled");
+	snprintf(p1, sizeof(p1), "%s/usb/1-7/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/usb/1-9/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/usb/usb1/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/usb/usb3/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+
+	/* Only PTXH (0000:02:00.0, XHCI with enabled keyboard 1-1) stays enabled */
+	snprintf(p1, sizeof(p1), "%s/pci/0000:02:00.0/power/wakeup", tdir); assert_mock_line(p1, "enabled");
+	snprintf(p1, sizeof(p1), "%s/pci/0000:00:01.1/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/pci/0000:00:03.1/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/pci/0000:00:07.1/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/pci/0000:00:08.1/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/pci/0000:09:00.3/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/pci/0000:03:04.0/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/pci/0000:03:08.0/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+	snprintf(p1, sizeof(p1), "%s/pci/0000:03:09.0/power/wakeup", tdir); assert_mock_line(p1, "disabled");
+
+	/* Verify /proc/acpi/wakeup toggles: all non-keyboard PCI bridges/devices toggled; PTXH, PWRB, SLPB preserved */
+	FILE *lf = fopen(log_file, "r");
+	CHECK(lf != NULL);
+	char log_buf[512] = {0};
+	size_t nrd = fread(log_buf, 1, sizeof(log_buf) - 1, lf);
+	log_buf[nrd] = '\0';
+	fclose(lf);
+
+	CHECK(strstr(log_buf, "GP12\n") != NULL);
+	CHECK(strstr(log_buf, "GP13\n") != NULL);
+	CHECK(strstr(log_buf, "XHC0\n") != NULL);
+	CHECK(strstr(log_buf, "GPP0\n") != NULL);
+	CHECK(strstr(log_buf, "GPP8\n") != NULL);
+	CHECK(strstr(log_buf, "PT24\n") != NULL);
+	CHECK(strstr(log_buf, "PT28\n") != NULL);
+	CHECK(strstr(log_buf, "PT29\n") != NULL);
+	CHECK(strstr(log_buf, "PTXH") == NULL);
+	CHECK(strstr(log_buf, "PWRB") == NULL);
+	CHECK(strstr(log_buf, "SLPB") == NULL);
+
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tdir);
+	CHECK(system(cmd) == 0);
+}
+
 int main(int argc, char *argv[]) {
 	const char *proof_dir = NULL;
 	if (argc >= 3 && strcmp(argv[1], "--dump-proof") == 0) {
@@ -484,6 +846,7 @@ int main(int argc, char *argv[]) {
 	test_bar_rendering(proof_dir);
 	test_ipc_formatting();
 	test_brightness_and_power_helpers();
+	test_suspend_wakeup_sanitizer();
 	printf("test_curvewm: %d assertions passed\n", g_pass);
 	return 0;
 }

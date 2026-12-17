@@ -1103,6 +1103,12 @@ static void manage_window(struct x11_wm *wm, xcb_window_t win) {
 	xcb_grab_button(wm->conn, 0, win, XCB_EVENT_MASK_BUTTON_PRESS,
 		XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE,
 		XCB_BUTTON_INDEX_1, XCB_MOD_MASK_ANY);
+	xcb_grab_button(wm->conn, 0, win, XCB_EVENT_MASK_BUTTON_PRESS,
+		XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE,
+		XCB_BUTTON_INDEX_2, XCB_MOD_MASK_ANY);
+	xcb_grab_button(wm->conn, 0, win, XCB_EVENT_MASK_BUTTON_PRESS,
+		XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE,
+		XCB_BUTTON_INDEX_3, XCB_MOD_MASK_ANY);
 	xcb_grab_button(wm->conn, 0, win,
 		XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION,
 		XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE,
@@ -1861,6 +1867,9 @@ static void begin_x11_drag(struct x11_wm *wm, struct x11_client *c,
 }
 
 static void handle_button_press(struct x11_wm *wm, xcb_button_press_event_t *ev) {
+	/* Any click on top bar, client window, or root desktop collapses curve-shell's radial dock */
+	curve_shell_notify_collapse_dock();
+
 	int bar_out = find_bar_win_output(wm, ev->event);
 	if (bar_out >= 0) {
 		handle_bar_button(wm, bar_out, ev);
@@ -1880,7 +1889,7 @@ static void handle_button_press(struct x11_wm *wm, xcb_button_press_event_t *ev)
 			return;
 		}
 	}
-	xcb_allow_events(wm->conn, XCB_ALLOW_REPLAY_POINTER, ev->time);
+	xcb_allow_events(wm->conn, XCB_ALLOW_REPLAY_POINTER, XCB_CURRENT_TIME);
 	xcb_flush(wm->conn);
 }
 

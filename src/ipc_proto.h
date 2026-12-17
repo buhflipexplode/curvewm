@@ -12,9 +12,46 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define CURVE_MAX_OUTPUTS 16
+
+static inline void curve_shell_socket_path(char *buf, size_t len) {
+	const char *xdg = getenv("XDG_RUNTIME_DIR");
+	if (xdg && *xdg) {
+		snprintf(buf, len, "%s/curve-shell.sock", xdg);
+	} else {
+		snprintf(buf, len, "/tmp/curve-shell-%u.sock", (unsigned)getuid());
+	}
+}
+
+/* Non-blocking fire-and-forget notification so any desktop/bar/window click collapses the dock */
+static inline void curve_shell_notify_collapse_dock(void) {
+	char path[256];
+	curve_shell_socket_path(path, sizeof(path));
+	struct stat st;
+	if (stat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+		return;
+	}
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		return;
+	}
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	size_t plen = strlen(path);
+	if (plen < sizeof(sa.sun_path)) {
+		memcpy(sa.sun_path, path, plen + 1);
+		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+			(void)send(fd, "collapse-dock\n", 14, MSG_NOSIGNAL);
+		}
+	}
+	close(fd);
+}
 
 static inline void curve_ipc_socket_path(char *buf, size_t len, bool is_x11) {
 	const char *xdg = getenv("XDG_RUNTIME_DIR");

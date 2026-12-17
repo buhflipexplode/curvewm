@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * curvewm - Wayland desktop compositor and hybrid tiling/floating window manager
- * for Curve Linux (0.2.1).
+ * for Curve Linux (0.2.2).
  *
  * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, stb_image,
  * and libxkbcommon.
@@ -2619,6 +2619,9 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		return;
 	}
 
+	/* Clicking outside layer-shell surfaces (top bar, client window, or desktop) collapses radial dock */
+	curve_shell_notify_collapse_dock();
+
 	/* Per-output 38px Kerno top bar clicks */
 	int bx = 0, by = 0;
 	struct curve_output *bar_co = builtin_bar_at(
@@ -4475,7 +4478,7 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-	wlr_log(WLR_INFO, "curvewm 0.2.1 running on WAYLAND_DISPLAY=%s (ipc=%s)",
+	wlr_log(WLR_INFO, "curvewm 0.2.2 running on WAYLAND_DISPLAY=%s (ipc=%s)",
 		socket, server.ipc_sock_path);
 	wl_display_run(server.wl_display);
 	server.shutting_down = true;

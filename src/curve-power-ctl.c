@@ -17,12 +17,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/vt.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -204,8 +206,290 @@ static void switch_to_vt_bounded(int tty_fd, int vt) {
 	sigaction(SIGALRM, &old_sa, NULL);
 }
 
+static void trim_line(char *s) {
+	if (!s) return;
+	size_t len = strlen(s);
+	while (len > 0 && isspace((unsigned char)s[len - 1])) {
+		s[--len] = '\0';
+	}
+	char *p = s;
+	while (*p && isspace((unsigned char)*p)) p++;
+	if (p != s) {
+		memmove(s, p, strlen(p) + 1);
+	}
+}
+
+static bool ci_contains_str(const char *hay, const char *needle) {
+	if (!hay || !needle || !*needle) return false;
+	size_t nlen = strlen(needle);
+	for (const char *p = hay; *p; p++) {
+		size_t i = 0;
+		while (i < nlen && p[i] &&
+				tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+			i++;
+		}
+		if (i == nlen) return true;
+	}
+	return false;
+}
+
+/* Return true strictly for pure USB keyboard devices:
+ *   - At least one HID Boot Keyboard interface (bInterfaceClass=03, SubClass=01, Protocol=01)
+ *   - NO HID Mouse interface (bInterfaceClass=03 & bInterfaceProtocol=02)
+ *   - NOT a hub (09), Bluetooth/wireless radio (e0), or product matching Receiver/Mouse/Bluetooth/Hub
+ */
+static bool usb_device_is_pure_keyboard(const char *usb_root, const char *dev_name) {
+	char path[512], buf[256];
+
+	snprintf(path, sizeof(path), "%s/%s/bDeviceClass", usb_root, dev_name);
+	if (read_first_line(path, buf, sizeof(buf))) {
+		trim_line(buf);
+		if (strcasecmp(buf, "09") == 0 || strcasecmp(buf, "e0") == 0) {
+			return false;
+		}
+	}
+
+	snprintf(path, sizeof(path), "%s/%s/product", usb_root, dev_name);
+	if (read_first_line(path, buf, sizeof(buf))) {
+		if (ci_contains_str(buf, "receiver") ||
+				ci_contains_str(buf, "mouse") ||
+				ci_contains_str(buf, "bluetooth") ||
+				ci_contains_str(buf, "hub")) {
+			return false;
+		}
+	}
+
+	DIR *dp = opendir(usb_root);
+	if (!dp) return false;
+
+	bool has_kbd = false;
+	bool has_mouse = false;
+	bool disqualified = false;
+	size_t dlen = strlen(dev_name);
+	struct dirent *de;
+
+	while ((de = readdir(dp)) != NULL) {
+		if (strncmp(de->d_name, dev_name, dlen) != 0 || de->d_name[dlen] != ':') {
+			continue;
+		}
+		char icls[32] = {0}, isub[32] = {0}, iproto[32] = {0};
+		snprintf(path, sizeof(path), "%s/%s/bInterfaceClass", usb_root, de->d_name);
+		if (!read_first_line(path, icls, sizeof(icls))) continue;
+		snprintf(path, sizeof(path), "%s/%s/bInterfaceSubClass", usb_root, de->d_name);
+		(void)read_first_line(path, isub, sizeof(isub));
+		snprintf(path, sizeof(path), "%s/%s/bInterfaceProtocol", usb_root, de->d_name);
+		(void)read_first_line(path, iproto, sizeof(iproto));
+		trim_line(icls);
+		trim_line(isub);
+		trim_line(iproto);
+
+		if (strcasecmp(icls, "09") == 0 || strcasecmp(icls, "e0") == 0) {
+			disqualified = true;
+		} else if (strcasecmp(icls, "03") == 0 && strcasecmp(iproto, "02") == 0) {
+			has_mouse = true;
+		} else if (strcasecmp(icls, "03") == 0 &&
+				strcasecmp(isub, "01") == 0 &&
+				strcasecmp(iproto, "01") == 0) {
+			has_kbd = true;
+		}
+	}
+	closedir(dp);
+	return has_kbd && !has_mouse && !disqualified;
+}
+
+static void sanitize_usb_wakeup_sources(const char *usb_root) {
+	DIR *dp = opendir(usb_root);
+	if (!dp) return;
+
+	struct dirent *de;
+	while ((de = readdir(dp)) != NULL) {
+		if (de->d_name[0] == '.' || strchr(de->d_name, ':') != NULL) {
+			continue;
+		}
+		char wpath[512], cur[64];
+		snprintf(wpath, sizeof(wpath), "%s/%s/power/wakeup", usb_root, de->d_name);
+		if (!read_first_line(wpath, cur, sizeof(cur))) {
+			continue;
+		}
+		trim_line(cur);
+		bool keep = usb_device_is_pure_keyboard(usb_root, de->d_name);
+		if (keep) {
+			if (strcmp(cur, "enabled") != 0) {
+				(void)write_str_file(wpath, "enabled\n");
+			}
+		} else {
+			if (strcmp(cur, "enabled") == 0) {
+				(void)write_str_file(wpath, "disabled\n");
+			}
+		}
+	}
+	closedir(dp);
+}
+
+/* Return true iff pci_bdf is an XHCI/USB controller (PCI class 0x0c03*) that currently
+ * has at least one child USB device with power/wakeup == enabled. */
+static bool pci_is_usb_ctrl_with_enabled_child(const char *pci_root,
+		const char *usb_root, const char *bdf) {
+	if (!bdf || !*bdf) return false;
+
+	char cpath[512], cls[64];
+	snprintf(cpath, sizeof(cpath), "%s/%s/class", pci_root, bdf);
+	if (!read_first_line(cpath, cls, sizeof(cls))) {
+		return false;
+	}
+	trim_line(cls);
+	if (strncasecmp(cls, "0x0c03", 6) != 0) {
+		return false;
+	}
+
+	char pdir[512], pci_rp[PATH_MAX];
+	snprintf(pdir, sizeof(pdir), "%s/%s", pci_root, bdf);
+	bool have_pci_rp = (realpath(pdir, pci_rp) != NULL);
+	size_t pci_rplen = have_pci_rp ? strlen(pci_rp) : 0;
+
+	char needle[96];
+	snprintf(needle, sizeof(needle), "/%s/", bdf);
+
+	DIR *dp = opendir(usb_root);
+	if (!dp) return false;
+
+	bool found = false;
+	struct dirent *de;
+	while ((de = readdir(dp)) != NULL) {
+		if (de->d_name[0] == '.' || strchr(de->d_name, ':') != NULL) {
+			continue;
+		}
+		char wpath[512], wstate[64];
+		snprintf(wpath, sizeof(wpath), "%s/%s/power/wakeup", usb_root, de->d_name);
+		if (!read_first_line(wpath, wstate, sizeof(wstate))) {
+			continue;
+		}
+		trim_line(wstate);
+		if (strcmp(wstate, "enabled") != 0) {
+			continue;
+		}
+
+		char udir[512], usb_rp[PATH_MAX];
+		snprintf(udir, sizeof(udir), "%s/%s", usb_root, de->d_name);
+		if (realpath(udir, usb_rp) != NULL) {
+			if ((have_pci_rp && strncmp(usb_rp, pci_rp, pci_rplen) == 0 &&
+					usb_rp[pci_rplen] == '/') ||
+					strstr(usb_rp, needle) != NULL) {
+				found = true;
+				break;
+			}
+		}
+	}
+	closedir(dp);
+	return found;
+}
+
+static void sanitize_wakeup_sources(void) {
+	const char *usb_root = getenv("CURVE_USB_SYSFS");
+	if (!usb_root || !*usb_root) usb_root = "/sys/bus/usb/devices";
+	const char *pci_root = getenv("CURVE_PCI_SYSFS");
+	if (!pci_root || !*pci_root) pci_root = "/sys/bus/pci/devices";
+	const char *acpi_path = getenv("CURVE_ACPI_WAKEUP");
+	if (!acpi_path || !*acpi_path) acpi_path = "/proc/acpi/wakeup";
+	const char *toggle_log = getenv("CURVE_ACPI_TOGGLE_LOG");
+
+	/* 1. Sanitize USB wakeup sources first so only pure USB keyboards remain enabled */
+	sanitize_usb_wakeup_sources(usb_root);
+
+	/* 2. Sanitize PCI sysfs power/wakeup attributes */
+	DIR *pdp = opendir(pci_root);
+	if (pdp) {
+		struct dirent *de;
+		while ((de = readdir(pdp)) != NULL) {
+			if (de->d_name[0] == '.') continue;
+			char wpath[512], cur[64];
+			snprintf(wpath, sizeof(wpath), "%s/%s/power/wakeup", pci_root, de->d_name);
+			if (!read_first_line(wpath, cur, sizeof(cur))) continue;
+			trim_line(cur);
+			bool keep = pci_is_usb_ctrl_with_enabled_child(pci_root, usb_root, de->d_name);
+			if (!keep && strcmp(cur, "enabled") == 0) {
+				(void)write_str_file(wpath, "disabled\n");
+			} else if (keep && strcmp(cur, "disabled") == 0) {
+				(void)write_str_file(wpath, "enabled\n");
+			}
+		}
+		closedir(pdp);
+	}
+
+	/* 3. Sanitize /proc/acpi/wakeup: disable *enabled pci:... entries unless USB ctrl with enabled kbd child.
+	 * Never disable non-PCI entries (PWRB, SLPB, LID0, etc.). */
+	FILE *fp = fopen(acpi_path, "r");
+	if (!fp) return;
+
+	char to_disable[128][16];
+	int n_disable = 0;
+	char keep_names[64][16];
+	int n_keep = 0;
+	char line[256];
+
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		char dev[16] = {0}, sstate[16] = {0}, status[32] = {0}, sysnode[128] = {0};
+		int nf = sscanf(line, "%15s %15s %31s %127s", dev, sstate, status, sysnode);
+		if (nf < 3 || strcmp(dev, "Device") == 0) {
+			continue;
+		}
+		if (strcmp(status, "*enabled") != 0) {
+			continue;
+		}
+		if (nf < 4 || strncmp(sysnode, "pci:", 4) != 0) {
+			/* Non-PCI ACPI wake source (e.g. PWRB / SLPB) -> preserve */
+			continue;
+		}
+		const char *bdf = sysnode + 4;
+		if (pci_is_usb_ctrl_with_enabled_child(pci_root, usb_root, bdf)) {
+			if (n_keep < 64) {
+				snprintf(keep_names[n_keep++], sizeof(keep_names[0]), "%s", dev);
+			}
+		} else if (n_disable < 128) {
+			bool dup = false;
+			for (int i = 0; i < n_disable; i++) {
+				if (strcmp(to_disable[i], dev) == 0) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				snprintf(to_disable[n_disable++], sizeof(to_disable[0]), "%s", dev);
+			}
+		}
+	}
+	fclose(fp);
+
+	for (int i = 0; i < n_disable; i++) {
+		bool shared_with_keep = false;
+		for (int k = 0; k < n_keep; k++) {
+			if (strcmp(to_disable[i], keep_names[k]) == 0) {
+				shared_with_keep = true;
+				break;
+			}
+		}
+		if (shared_with_keep) continue;
+
+		char msg[24];
+		snprintf(msg, sizeof(msg), "%s\n", to_disable[i]);
+		(void)write_str_file(acpi_path, msg);
+		if (toggle_log && *toggle_log) {
+			int lfd = open(toggle_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+			if (lfd >= 0) {
+				(void)write(lfd, msg, strlen(msg));
+				close(lfd);
+			}
+		}
+	}
+}
+
 static int do_suspend_root(void) {
+	if (getenv("CURVE_PM_DRYRUN")) {
+		sanitize_wakeup_sources();
+		return 0;
+	}
 	sync();
+	sanitize_wakeup_sources();
 
 	int tty_fd = open_console_fd();
 	int orig_vt = detect_active_vt(tty_fd);
@@ -384,7 +668,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	if (strcmp(act, "suspend") == 0) {
-		if (geteuid() == 0) {
+		if (geteuid() == 0 || getenv("CURVE_PM_DRYRUN") != NULL) {
 			return do_suspend_root();
 		}
 		int rc = escalate_nonroot(argv[0], "suspend", NULL);

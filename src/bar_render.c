@@ -216,21 +216,26 @@ void bar_render(uint32_t *pixels, int w, int h,
 		rx = bx - gap;
 	}
 
-	/* 7. Quick Settings Pill (Network + Volume status icons) */
+	/* 7. Quick Settings / System Tray Pill (Network + Volume status icons)
+	 * 4-Color Semantic Rule:
+	 *   - Connected/Unmuted active interactive status icons -> pal->text_primary (WHITE)
+	 *   - Disconnected/Muted tray states                    -> pal->text_muted   (GREY)
+	 */
 	{
 		enum curve_net_kind nk = st->telemetry ? st->telemetry->net_kind : CURVE_NET_NONE;
 		int vol = st->telemetry ? st->telemetry->vol_pct : 50;
 		bool muted = st->telemetry ? st->telemetry->vol_muted : false;
+		bool vol_off = (muted || vol == 0);
 
 		const char *net_ic = (nk == CURVE_NET_WIFI) ? PEBBLE_WIFI_4
 			: (nk == CURVE_NET_ETH ? PEBBLE_ETHERNET : PEBBLE_WIFI_OFF);
 		uint32_t net_col = (nk == CURVE_NET_NONE) ? pal->text_muted : pal->text_primary;
 
 		const char *vol_ic = PEBBLE_VOL_HIGH;
-		if (muted || vol == 0) vol_ic = PEBBLE_VOL_MUTE;
+		if (vol_off) vol_ic = PEBBLE_VOL_MUTE;
 		else if (vol < 35) vol_ic = PEBBLE_VOL_LOW;
 		else if (vol < 70) vol_ic = PEBBLE_VOL_MED;
-		uint32_t vol_col = muted ? pal->accent : pal->text_primary;
+		uint32_t vol_col = vol_off ? pal->text_muted : pal->text_primary;
 
 		int niw = ui_measure_text(f_icon, net_ic);
 		int viw = ui_measure_text(f_icon, vol_ic);
@@ -290,40 +295,48 @@ void bar_render(uint32_t *pixels, int w, int h,
 
 		int pw = content_w + 18;
 		if (pw <= avail) {
+			/* 4-Color Semantic Rule:
+			 *   - Normal load (< 80%): prefix icons = GREY (text_secondary), values = WHITE (text_primary)
+			 *   - High-load alert (>= 80%): metric icon & value = PINK (accent)
+			 */
+			const int alert_pct = 80;
 			int bx = rx - pw;
-			bool any_alert = (td->cpu_pct >= 60 || td->ram_pct >= 75 ||
-				td->disk_pct >= 85 || (td->gpu_avail && td->gpu_pct >= 60));
+			bool cpu_hi = (td->cpu_pct >= alert_pct);
+			bool ram_hi = (td->ram_pct >= alert_pct);
+			bool dsk_hi = (show_disk && td->disk_pct >= alert_pct);
+			bool gpu_hi = (show_gpu && td->gpu_avail && td->gpu_pct >= alert_pct);
+			bool any_alert = (cpu_hi || ram_hi || dsk_hi || gpu_hi);
 			ui_draw_pill(pixels, w, h, bx, py, pw, ph, pr,
 				pal->bg_surface, any_alert ? pal->accent_border : pal->border);
 
 			int tx = bx + 9;
 			int max_x = bx + pw - 6;
-			uint32_t c_cpu = td->cpu_pct >= 60 ? pal->accent : pal->text_primary;
-			uint32_t c_ram = td->ram_pct >= 75 ? pal->accent : pal->text_primary;
-			uint32_t c_dsk = td->disk_pct >= 85 ? pal->accent : pal->text_primary;
-			uint32_t c_gpu = td->gpu_pct >= 60 ? pal->accent : pal->text_primary;
+			uint32_t c_cpu = cpu_hi ? pal->accent : pal->text_primary;
+			uint32_t c_ram = ram_hi ? pal->accent : pal->text_primary;
+			uint32_t c_dsk = dsk_hi ? pal->accent : pal->text_primary;
+			uint32_t c_gpu = gpu_hi ? pal->accent : pal->text_primary;
 
 			ui_draw_text(dst, f_icon, PEBBLE_CPU, tx, base_icon, max_x,
-				td->cpu_pct >= 60 ? pal->accent : pal->text_secondary);
+				cpu_hi ? pal->accent : pal->text_secondary);
 			tx += ic_cpu + 3;
 			tx = ui_draw_text(dst, f_mono, cpu_s, tx, base_mono, max_x, c_cpu) + 8;
 
 			ui_draw_text(dst, f_icon, PEBBLE_RAM, tx, base_icon, max_x,
-				td->ram_pct >= 75 ? pal->accent : pal->text_secondary);
+				ram_hi ? pal->accent : pal->text_secondary);
 			tx += ic_ram + 3;
 			tx = ui_draw_text(dst, f_mono, ram_s, tx, base_mono, max_x, c_ram);
 
 			if (show_disk) {
 				tx += 8;
 				ui_draw_text(dst, f_icon, PEBBLE_DISK, tx, base_icon, max_x,
-					td->disk_pct >= 85 ? pal->accent : pal->text_secondary);
+					dsk_hi ? pal->accent : pal->text_secondary);
 				tx += ic_dsk + 3;
 				tx = ui_draw_text(dst, f_mono, disk_s, tx, base_mono, max_x, c_dsk);
 			}
 			if (show_gpu) {
 				tx += 8;
 				ui_draw_text(dst, f_icon, PEBBLE_GPU, tx, base_icon, max_x,
-					td->gpu_pct >= 60 ? pal->accent : pal->text_secondary);
+					gpu_hi ? pal->accent : pal->text_secondary);
 				tx += ic_gpu + 3;
 				tx = ui_draw_text(dst, f_mono, gpu_s, tx, base_mono, max_x, c_gpu);
 			}
@@ -331,7 +344,7 @@ void bar_render(uint32_t *pixels, int w, int h,
 				tx += 8;
 				ui_draw_text(dst, f_icon, PEBBLE_DOWNLOAD, tx, base_icon, max_x, pal->text_secondary);
 				tx += ic_dn + 3;
-				ui_draw_text(dst, f_mono, net_s, tx, base_mono, max_x, pal->text_secondary);
+				ui_draw_text(dst, f_mono, net_s, tx, base_mono, max_x, pal->text_primary);
 			}
 
 			if (hits) {
@@ -408,6 +421,11 @@ void bar_render(uint32_t *pixels, int w, int h,
 		clock_x = rx - 4 - clock_pw;
 	}
 	if (clock_x >= lx && clock_x + clock_pw <= rx) {
+		/* 4-Color Semantic Rule:
+		 *   - Both Calendar and Clock prefix icons = GREY (text_secondary)
+		 *   - Separator dot = GREY (text_muted)
+		 *   - HH:MM primary clock readout = WHITE (text_primary)
+		 */
 		ui_draw_pill(pixels, w, h, clock_x, py, clock_pw, ph, pr, pal->bg_surface, pal->border);
 		int tx = clock_x + 10;
 		int max_x = clock_x + clock_pw - 8;
@@ -416,12 +434,12 @@ void bar_render(uint32_t *pixels, int w, int h,
 			tx += cal_iw + cal_gap;
 		}
 		tx = ui_draw_text(dst, f_ui, date_str, tx, base_ui, max_x, pal->text_secondary);
-		/* Coral separator dot */
+		/* Neutral grey separator dot */
 		ui_fill_circle(pixels, w, h, (float)(tx + dot_zone / 2),
-			(float)py + (float)ph * 0.5f, 2.1f, pal->accent);
+			(float)py + (float)ph * 0.5f, 2.1f, pal->text_muted);
 		tx += dot_zone;
 		if (clk_iw > 0) {
-			ui_draw_text(dst, f_icon, PEBBLE_CLOCK, tx, base_icon, max_x, pal->accent);
+			ui_draw_text(dst, f_icon, PEBBLE_CLOCK, tx, base_icon, max_x, pal->text_secondary);
 			tx += clk_iw + clk_gap;
 		}
 		ui_draw_text(dst, f_mono, time_str, tx, base_mono, max_x, pal->text_primary);
@@ -449,12 +467,16 @@ void bar_render(uint32_t *pixels, int w, int h,
 			if (pw > max_pw) pw = max_pw;
 			if (pw < 64 && avail >= 64) pw = 64;
 
+			/* 4-Color Semantic Rule:
+			 *   - Focused window app icon + title = WHITE (text_primary), NEVER pink!
+			 *   - Unfocused Desktop icon + label  = GREY (text_muted)
+			 */
 			ui_draw_pill(pixels, w, h, lx, py, pw, ph, pr, pal->bg_surface, pal->border);
 			int tx = lx + 10;
 			int max_x = lx + pw - 8;
 			if (iw > 0) {
 				ui_draw_text(dst, f_icon, icon, tx, base_icon, max_x,
-					st->has_focused ? pal->accent : pal->text_muted);
+					st->has_focused ? pal->text_primary : pal->text_muted);
 				tx += iw + igap;
 			}
 			ui_draw_text_ellipsis(dst, st->has_focused ? f_bold : f_ui, label,
