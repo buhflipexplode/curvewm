@@ -1,6 +1,8 @@
 curvewm
 curvewm-x11
 curvewm-ctl
+curve-brightness
+curve-power-ctl
 curve-dpms
 yserver-wrap
 test-curvewm

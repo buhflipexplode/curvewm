@@ -35,8 +35,9 @@ Print usage information and exit.
 .Bl -tag -width "fullscreen [toggle|on|off]"
 .It Ic status Op Fl -json | Fl -kv
 Print current workspace, occupied bitmask, layout mode, theme, scrim opacity,
-focused window metadata, and running application list as key=value lines or
-single-line JSON.
+compositor output brightness, active wallpaper path, multi-monitor output
+geometries, focused window metadata, and running application list as key=value
+lines or single-line JSON.
 .It Ic subscribe
 Stream one single-line JSON status snapshot immediately and on every subsequent
 state change until disconnected.
@@ -58,10 +59,21 @@ Toggle or set fullscreen mode on the focused window.
 Request that the focused window close.
 .It Ic float-resize
 Toggle floating state on the focused window.
+.It Ic wallpaper Ar path
+Apply a picture wallpaper live across all connected outputs and persist the
+selection to
+.Pa ~/.config/curve/wallpaper .
+.It Ic brightness Ar 5..100 | +N | -N
+Adjust compositor output CRTC gamma brightness across all connected monitors
+without modifying wallpaper scrim.
 .It Ic scrim Ar 0..100
-Adjust the desktop wallpaper scrim opacity percentage.
+Adjust optional desktop wallpaper scrim opacity percentage
+.Pq default 0 .
 .It Ic theme Ar dark | light | toggle
 Switch between Matte Dark and Daylight Paper shell themes.
+.It Ic wake-outputs
+Force full CRTC modeset re-commit, DPMS ON, gamma LUT re-application, and full
+scene damage across all outputs after system suspend/resume.
 .El
 .Sh EXIT STATUS
 .Ex -std

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * bar_render.h - Shared 38px Kerno-style top bar renderer, clickable hitboxes,
- * and 36px matte SSD titlebar renderer for curvewm and curvewm-x11.
+ * bar_render.h - Shared 38px Kerno-style top bar renderer and clickable
+ * pill hitboxes for curvewm and curvewm-x11 (frameless windows, no SSD titlebar).
  */
 #ifndef CURVE_BAR_RENDER_H
 #define CURVE_BAR_RENDER_H
@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 #define CURVE_BAR_HEIGHT       38
-#define CURVE_TITLEBAR_HEIGHT  36
+#define CURVE_TITLEBAR_HEIGHT  0
 #define CURVE_PILL_HEIGHT      26
 #define CURVE_PILL_Y           6
 #define CURVE_PILL_RADIUS      6.0f
@@ -32,12 +32,6 @@ enum curve_bar_hit {
 	BAR_HIT_TELEMETRY,
 	BAR_HIT_QUICK_SETTINGS,
 	BAR_HIT_LAYOUT,
-};
-
-enum curve_title_btn {
-	TITLE_BTN_NONE = 0,
-	TITLE_BTN_MAXIMIZE,
-	TITLE_BTN_CLOSE,
 };
 
 struct curve_bar_hitboxes {
@@ -81,16 +75,5 @@ void bar_render(uint32_t *pixels, int w, int h,
 /* Hit-test (x, y) against the rendered bar layout; sets *out_ws (1..10) on BAR_HIT_WS_DOT. */
 enum curve_bar_hit bar_hit_test(const struct curve_bar_hitboxes *hits,
 	int x, int y, int *out_ws);
-
-/* Render the 36px matte SSD titlebar into ARGB8888 buffer (w x CURVE_TITLEBAR_HEIGHT). */
-void bar_draw_titlebar(uint32_t *pixels, int w, int h,
-	const struct curve_fonts *fonts,
-	enum curve_theme_id theme,
-	bool focused, bool maximized,
-	enum curve_title_btn hover_btn,
-	const char *app_id, const char *title);
-
-/* Hit-test (x, y) in titlebar-local coordinates (0..w, 0..36). */
-enum curve_title_btn titlebar_hit_test(int w, int h, int x, int y);
 
 #endif /* CURVE_BAR_RENDER_H */

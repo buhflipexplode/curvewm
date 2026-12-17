@@ -14,6 +14,14 @@ launcher is installed.
 EOF
 }
 
+notify_err() {
+	msg=$1
+	if command -v notify-send >/dev/null 2>&1; then
+		notify-send -u critical "Curve Power" "$msg" >/dev/null 2>&1 || :
+	fi
+	echo "curve-logout: $msg" >&2
+}
+
 signal_wm() {
 	target=$1
 	uid=$(id -u)
@@ -50,46 +58,77 @@ do_lock() {
 		exec /usr/bin/curve-hotkey lock
 	elif [ -x /usr/lib/curvewm/curve-hotkey ]; then
 		exec /usr/lib/curvewm/curve-hotkey lock
+	elif command -v curve-hotkey >/dev/null 2>&1; then
+		exec curve-hotkey lock
 	fi
-	echo "curve-logout: curve-hotkey not found" >&2
+	notify_err "curve-hotkey not found"
 	exit 1
 }
 
+wake_compositor() {
+	if command -v curvewm-ctl >/dev/null 2>&1; then
+		curvewm-ctl wake-outputs >/dev/null 2>&1 || :
+	fi
+	if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -x /usr/lib/curvewm/curve-dpms ]; then
+		/usr/lib/curvewm/curve-dpms on >/dev/null 2>&1 || :
+	fi
+}
+
 do_suspend() {
-	if [ -S /run/dbus/system_bus_socket ] && command -v loginctl >/dev/null 2>&1; then
-		loginctl suspend >/dev/null 2>&1 && return 0
+	if [ -x /usr/bin/curve-power-ctl ]; then
+		if [ "$(id -u)" = "0" ]; then
+			if /usr/bin/curve-power-ctl suspend; then
+				wake_compositor
+				return 0
+			fi
+		elif command -v doas >/dev/null 2>&1 && doas -n /usr/bin/curve-power-ctl suspend >/dev/null 2>&1; then
+			wake_compositor
+			return 0
+		elif /usr/bin/curve-power-ctl suspend >/dev/null 2>&1; then
+			wake_compositor
+			return 0
+		fi
+	fi
+	if [ -e /run/elogind.pid ] && command -v loginctl >/dev/null 2>&1; then
+		if loginctl suspend >/dev/null 2>&1; then
+			wake_compositor
+			return 0
+		fi
 	fi
 	if [ -w /sys/power/state ]; then
-		printf 'mem\n' >/sys/power/state && return 0
+		if printf 'mem\n' >/sys/power/state; then
+			wake_compositor
+			return 0
+		fi
 	fi
-	if command -v doas >/dev/null 2>&1; then
-		doas -n /bin/sh -c 'printf "mem\n" >/sys/power/state' >/dev/null 2>&1 && return 0
-	fi
-	if command -v sudo >/dev/null 2>&1; then
-		sudo -n /bin/sh -c 'printf "mem\n" >/sys/power/state' >/dev/null 2>&1 && return 0
-	fi
-	echo "curve-logout: unable to suspend (requires elogind or root/doas/sudo)" >&2
+	notify_err "unable to suspend (ensure user is in :wheel and opendoas permits curve-power-ctl)"
 	return 1
 }
 
 do_power() {
 	act=$1
-	if [ -S /run/dbus/system_bus_socket ] && command -v loginctl >/dev/null 2>&1; then
-		loginctl "$act" >/dev/null 2>&1 && return 0
+	if [ -x /usr/bin/curve-power-ctl ]; then
+		if [ "$(id -u)" = "0" ]; then
+			/usr/bin/curve-power-ctl "$act" && return 0
+		elif command -v doas >/dev/null 2>&1 && doas -n /usr/bin/curve-power-ctl "$act" >/dev/null 2>&1; then
+			return 0
+		elif /usr/bin/curve-power-ctl "$act" >/dev/null 2>&1; then
+			return 0
+		fi
 	fi
 	if command -v doas >/dev/null 2>&1; then
 		doas -n "/usr/sbin/$act" >/dev/null 2>&1 && return 0
 	fi
+	if [ -e /run/elogind.pid ] && command -v loginctl >/dev/null 2>&1; then
+		loginctl "$act" >/dev/null 2>&1 && return 0
+	fi
 	if command -v sudo >/dev/null 2>&1; then
 		sudo -n "/usr/sbin/$act" >/dev/null 2>&1 && return 0
 	fi
-	if [ -x "/usr/sbin/$act" ]; then
+	if [ "$(id -u)" = "0" ] && [ -x "/usr/sbin/$act" ]; then
 		"/usr/sbin/$act" && return 0
 	fi
-	if command -v "$act" >/dev/null 2>&1; then
-		"$act" && return 0
-	fi
-	echo "curve-logout: unable to execute $act (requires elogind or root/doas/sudo)" >&2
+	notify_err "unable to execute $act (ensure user is in :wheel and opendoas permits curve-power-ctl)"
 	return 1
 }
 

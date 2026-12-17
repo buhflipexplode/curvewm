@@ -2,40 +2,43 @@ curvewm
 =======
 
 Permissive 0BSD Wayland desktop compositor (wlroots 0.18), companion XCB/X11
-window manager (curvewm-x11), and UNIX IPC control client (curvewm-ctl) for
-Curve Linux.
+window manager (curvewm-x11), real monitor brightness and power helpers
+(curve-brightness, curve-power-ctl), and UNIX IPC control client (curvewm-ctl)
+for Curve Linux.
 
 Features
 --------
 
 - 10 workspaces (Alt+1..0 switch, Alt+Shift+1..0 move, scroll wheel on bar
-  workspace strip) with occupied bitmask, minimize, and fullscreen states.
+  workspace strip) with occupied bitmask, minimize, fullscreen, and
+  multi-monitor per-output window layout (Alt+Comma / Alt+Period).
 - Hybrid 3-mode layout engine shared across Wayland and X11:
   * Master-Stack with 10px outer/inner gaps (1=100%, 2=57.5/42.5%,
     3=59% master + 52.5/47.5% stack, 4=2x2 grid, 5+=master + stack)
-  * Gapless tiled mode (0px outer, 2px dividers)
+  * Gapless tiled mode (0px outer, 2px dividers, 0px window borders)
   * Free Floating mode
-- Frameless terminal rule (suppresses SSD titlebar on foot and st while keeping
-  a crisp 2px #EA8383 active focus border) and refined 36px matte SSD titlebars
-  for non-terminal windows with a 3px vertical coral focus bar, Pebble icon,
-  title, Maximize, and Close buttons.
-- 38px Kerno-style top bar rendered via pixman-1 + fcft in Matte Dark and
-  Daylight Paper themes (auto-hides if an external layer-shell top bar claims
-  an exclusive zone or via --no-bar): Curve logo pill, 5-dot scrollable
-  workspace strip, focused window pill, local date and clock pill, auto-hiding
-  MPRIS media pill, 2s non-blocking hardware telemetry pill (CPU/RAM/Disk/GPU/Net
-  with coral threshold alerts), quick settings status pill, and layout cycle
-  button.
-- Bundled 0BSD architectural concrete wallpaper at
-  /usr/share/backgrounds/curve/concrete.png rendered with configurable scrim
-  (auto-yields if external swaybg runs).
-- UNIX IPC sockets ($XDG_RUNTIME_DIR/curvewm.sock and curvewm-x11.sock) with
-  curvewm-ctl status, subscribe, workspace, layout, window, scrim, and theme
-  commands.
-- Hardware helper /usr/bin/curve-hotkey (volume, brightness, MPRIS media,
-  screenshots, screen lock), /usr/bin/curve-logout, startcurve, startcurve-x11,
-  lazy XWayland, rootless yserver, ext-idle-notify-v1, and
-  wlr-output-power-management-v1 (curve-dpms).
+- Clean frameless window geometry across all Wayland, XWayland, and X11
+  windows: negotiates xdg-decoration SERVER_SIDE without any server-side
+  titlebar, framing windows strictly with a 2px #EA8383 active border and
+  1px inactive border (0px in gapless and fullscreen modes).
+- Per-output 38px Kerno-style top bar rendered via pixman-1 + fcft in Matte
+  Dark and Daylight Paper themes: Curve logo pill, 5-dot scrollable workspace
+  strip, focused window actions pill, local date and clock pill, auto-hiding
+  MPRIS media pill, 2s non-blocking hardware telemetry pill, quick settings
+  status pill, and layout cycle button.
+- Multi-format static picture wallpapers (.jpg/.jpeg, .png, .bmp, .tga, and
+  optional .webp) with crisp bilinear cover-scaling per monitor, 0% scrim by
+  default, recursive ~/Pictures/Wallpaper and ~/Pictures/Wallpapers startup
+  discovery, live curvewm-ctl wallpaper switching, X11 _XROOTPMAP_ID and
+  ESETROOT_PMAP_ID root pixmap publishing, and bundled CC0-1.0 natural
+  landscape photographs in /usr/share/backgrounds/curve/.
+- 3-tier real monitor brightness (/usr/bin/curve-brightness): laptop sysfs
+  backlight, external desktop monitor VESA DDC/CI VCP 0x10 over /dev/i2c-*,
+  and compositor CRTC gamma LUT fallback (wlr_output_state_set_gamma_lut and
+  wlr-gamma-control-unstable-v1 on Wayland, xcb_randr_set_crtc_gamma on X11).
+- Hardware power and VT-safe suspend/resume helper (/usr/bin/curve-power-ctl)
+  with DRM session-active CRTC modeset + wake-outputs recovery and
+  ext-session-lock-v1 screen locking (swaylock on Wayland, slock on X11).
 
 Building and Testing
 --------------------
@@ -48,4 +51,6 @@ License
 -------
 
 0BSD (see COPYING). Bundled protocol XML files under protocols/ carry their
-upstream MIT notices.
+upstream MIT notices, src/stb_image.h is MIT OR Unlicense, and bundled natural
+landscape photographs under assets/ are dedicated to the public domain under
+CC0-1.0 (see assets/WALLPAPERS.CC0).

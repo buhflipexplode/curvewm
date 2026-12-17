@@ -16,15 +16,18 @@ is the companion X11 window manager for Curve Linux, designed to run on
 .Sy yserver
 or any X11 display server with visual and functional parity to
 .Ic curvewm .
-It provides 10 workspaces, a 3-mode hybrid layout engine
+It provides 10 workspaces, RandR multi-monitor per-output bars and CRTC gamma
+brightness, a 3-mode hybrid layout engine
 .Pq Master-Stack, Gapless, Floating ,
-a bundled architectural concrete root wallpaper with matte dark scrim,
-a 38-pixel Kerno-style top bar with Pebble icons and live system telemetry,
-frameless terminals for
-.Ic st
+multi-format picture root wallpapers published on
+.Dv _XROOTPMAP_ID
 and
-.Ic foot ,
-36-pixel matte server-side titlebars for non-terminal X11 clients,
+.Dv ESETROOT_PMAP_ID ,
+a 38-pixel Kerno-style top bar with Pebble icons and live system telemetry,
+clean frameless windows with a 2-pixel
+.Sq #EA8383
+active focus border and 1-pixel inactive border
+.Pq 0-pixel in gapless mode ,
 and a UNIX IPC control socket
 .Pq Pa $XDG_RUNTIME_DIR/curvewm-x11.sock
 controlled via
@@ -54,6 +57,10 @@ Cycle layout mode: Master-Stack, Gapless, Floating.
 Adjust the master split ratio.
 .It Ic Alt+J , Alt+K , Alt+Tab
 Cycle focus across visible windows.
+.It Ic Alt+Comma , Alt+Period
+Focus the previous or next connected monitor.
+.It Ic Alt+Shift+Comma , Alt+Shift+Period
+Move the focused window to the previous or next connected monitor.
 .It Ic Alt+Shift+Return
 Promote the focused window to the master slot.
 .It Ic Alt+Return
@@ -88,9 +95,15 @@ Terminal emulator command
 Fallback menu command
 .Pq defaults to Dq dmenu_run .
 .It Ev CURVEWM_WALLPAPER
-Path to an alternate PNG wallpaper.
-Defaults to
-.Pa /usr/share/backgrounds/curve/concrete.png .
+Path to an explicit picture wallpaper override.
+Otherwise resolves
+.Pa ~/.config/curve/wallpaper ,
+then
+.Pa ~/Pictures/Wallpaper
+or
+.Pa ~/Pictures/Wallpapers ,
+then
+.Pa /usr/share/backgrounds/curve/default.jpg .
 .El
 .Sh EXIT STATUS
 .Ex -std

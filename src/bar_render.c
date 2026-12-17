@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * bar_render.c - Shared 38px Kerno-style top bar and 36px matte SSD titlebar.
+ * bar_render.c - Shared 38px Kerno-style top bar renderer for curvewm and curvewm-x11.
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -493,94 +493,4 @@ enum curve_bar_hit bar_hit_test(const struct curve_bar_hitboxes *hits,
 	if (rect_contains(hits->quick_settings, x, y)) return BAR_HIT_QUICK_SETTINGS;
 	if (rect_contains(hits->layout_btn, x, y)) return BAR_HIT_LAYOUT;
 	return BAR_HIT_NONE;
-}
-
-/* ---------- Refined 36px Matte SSD Titlebar ---------- */
-
-enum curve_title_btn titlebar_hit_test(int w, int h, int x, int y) {
-	if (w < 80 || h < 20 || y < 4 || y >= h - 4) {
-		return TITLE_BTN_NONE;
-	}
-	int close_x0 = w - 30;
-	int close_x1 = w - 6;
-	int max_x0 = w - 58;
-	int max_x1 = w - 34;
-	if (x >= close_x0 && x < close_x1) return TITLE_BTN_CLOSE;
-	if (x >= max_x0 && x < max_x1) return TITLE_BTN_MAXIMIZE;
-	return TITLE_BTN_NONE;
-}
-
-void bar_draw_titlebar(uint32_t *pixels, int w, int h,
-		const struct curve_fonts *fonts,
-		enum curve_theme_id theme,
-		bool focused, bool maximized,
-		enum curve_title_btn hover_btn,
-		const char *app_id, const char *title) {
-	if (!pixels || w <= 0 || h <= 0) {
-		return;
-	}
-	const struct curve_palette *pal = curve_palette_get(theme);
-	uint32_t bg = focused ? pal->bg_surface : pal->bg_window;
-	ui_clear_premul(pixels, w, h, bg);
-	/* Crisp 1px separator line below titlebar */
-	ui_fill_rect(pixels, w, h, 0, h - 1, w, 1, pal->border);
-	/* 3px vertical #EA8383 coral focus accent bar on left */
-	ui_fill_rect(pixels, w, h, 0, 0, 3, h - 1,
-		focused ? pal->accent : pal->border);
-
-	pixman_image_t *dst = pixman_image_create_bits(
-		PIXMAN_a8r8g8b8, w, h, pixels, w * 4);
-	if (!dst) {
-		return;
-	}
-
-	struct fcft_font *f_ui = fonts ? fonts->ui : NULL;
-	struct fcft_font *f_bold = (fonts && fonts->ui_bold) ? fonts->ui_bold : f_ui;
-	struct fcft_font *f_icon = (fonts && fonts->icon) ? fonts->icon : f_ui;
-
-	int base_bold = ui_baseline_for_box(f_bold, 0, h - 1);
-	int base_icon = ui_baseline_for_box(f_icon, 0, h - 1);
-
-	/* Pebble app icon + bold title */
-	int tx = 12;
-	int title_max = w > 76 ? (w - 66) : (w - 8);
-	const char *ic = curve_app_pebble_icon(app_id, title);
-	int iw = ui_measure_text(f_icon, ic);
-	if (iw > 0 && tx + iw < title_max) {
-		ui_draw_text(dst, f_icon, ic, tx, base_icon, title_max,
-			focused ? pal->accent : pal->text_muted);
-		tx += iw + 8;
-	}
-	const char *tstr = (title && *title) ? title : ((app_id && *app_id) ? app_id : "Window");
-	ui_draw_text_ellipsis(dst, f_bold, tstr, tx, base_bold, title_max,
-		focused ? pal->text_primary : pal->text_secondary);
-
-	/* Right window control buttons: Maximize/Restore + Close (coral hover) */
-	if (w >= 80 && h >= 24) {
-		int by = (h - 24) / 2;
-		/* Maximize / Restore button */
-		int mx = w - 58;
-		if (hover_btn == TITLE_BTN_MAXIMIZE) {
-			ui_fill_rounded_rect(pixels, w, h, mx, by, 24, 24, 5.0f, pal->bg_surface_hover);
-		}
-		const char *m_ic = maximized ? PEBBLE_WIN_RESTORE : PEBBLE_WIN_MAXIMIZE;
-		int mw = ui_measure_text(f_icon, m_ic);
-		ui_draw_text(dst, f_icon, m_ic, mx + (24 - mw) / 2,
-			ui_baseline_for_box(f_icon, by, 24), mx + 22,
-			focused ? pal->text_secondary : pal->text_muted);
-
-		/* Close button (coral danger hover with dark WCAG AAA icon) */
-		int cx = w - 30;
-		bool close_hot = (hover_btn == TITLE_BTN_CLOSE);
-		if (close_hot) {
-			ui_fill_rounded_rect(pixels, w, h, cx, by, 24, 24, 5.0f, pal->accent);
-		}
-		int cw = ui_measure_text(f_icon, PEBBLE_WIN_CLOSE);
-		ui_draw_text(dst, f_icon, PEBBLE_WIN_CLOSE, cx + (24 - cw) / 2,
-			ui_baseline_for_box(f_icon, by, 24), cx + 22,
-			close_hot ? pal->text_on_accent
-				: (focused ? pal->text_secondary : pal->text_muted));
-	}
-
-	pixman_image_unref(dst);
 }

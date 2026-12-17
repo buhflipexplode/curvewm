@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <getopt.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,8 +34,11 @@ static void usage(const char *prog) {
 		"  fullscreen [toggle|on|off]\n"
 		"  close\n"
 		"  float-resize\n"
+		"  wallpaper <path>\n"
+		"  brightness <5..100|+N|-N>\n"
 		"  scrim <0..100>\n"
-		"  theme <dark|light|toggle>\n",
+		"  theme <dark|light|toggle>\n"
+		"  wake-outputs\n",
 		prog);
 }
 
@@ -120,7 +124,7 @@ int main(int argc, char *argv[]) {
 	bool is_status_kv = false;
 	bool is_status_json = false;
 
-	char wire[512];
+	char wire[2048];
 	if (strcmp(cmd, "status") == 0) {
 		if (optind + 1 < argc &&
 				(strcmp(argv[optind + 1], "--json") == 0 ||
@@ -130,6 +134,25 @@ int main(int argc, char *argv[]) {
 		} else {
 			is_status_kv = true;
 			snprintf(wire, sizeof(wire), "status\n");
+		}
+	} else if (strcmp(cmd, "wallpaper") == 0 && optind + 1 < argc) {
+		/* Resolve relative wallpaper paths against caller's CWD before sending */
+		char resolved[PATH_MAX];
+		const char *arg = argv[optind + 1];
+		if (arg[0] == '~' && (arg[1] == '/' || arg[1] == '\0')) {
+			const char *home = getenv("HOME");
+			if (home && *home) {
+				snprintf(resolved, sizeof(resolved), "%s%s", home, arg + 1);
+				arg = resolved;
+			}
+		} else if (arg[0] != '/') {
+			char *rp = realpath(arg, resolved);
+			if (rp) arg = rp;
+		}
+		int n = snprintf(wire, sizeof(wire), "wallpaper %s\n", arg);
+		if (n < 0 || (size_t)n >= sizeof(wire)) {
+			fprintf(stderr, "curvewm-ctl: wallpaper path too long\n");
+			return 1;
 		}
 	} else {
 		size_t off = 0;
@@ -163,7 +186,7 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 
-	char line[2048];
+	char line[8192];
 	if (is_subscribe) {
 		while (fgets(line, sizeof(line), fp)) {
 			fputs(line, stdout);

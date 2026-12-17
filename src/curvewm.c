@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * curvewm - Wayland desktop compositor and hybrid tiling/floating window manager
- * for Curve Linux (0.2.0 Kerno-inspired desktop shell).
+ * for Curve Linux (0.2.1).
  *
- * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, and libxkbcommon.
+ * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, stb_image,
+ * and libxkbcommon.
  */
 
 #ifndef _POSIX_C_SOURCE
@@ -49,6 +50,7 @@
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_gamma_control_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_input_device.h>
 #include <wlr/types/wlr_keyboard.h>
@@ -61,6 +63,7 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
@@ -101,11 +104,14 @@ struct curve_ipc_sub {
 	struct wl_event_source *ev_src;
 };
 
+struct curve_session_lock;
+
 struct curve_server {
 	struct wl_display *wl_display;
 	struct wl_event_loop *event_loop;
 	struct wlr_backend *backend;
 	struct wlr_session *session;
+	struct wl_listener session_active;
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_compositor *compositor;
@@ -122,24 +128,20 @@ struct curve_server {
 	struct wlr_scene_tree *layer_top;
 	struct wlr_scene_tree *layer_overlay;
 	struct wlr_scene_tree *layer_popups;
+	struct wlr_scene_tree *layer_lock;
+	struct wlr_scene_tree *layer_gamma;
 
-	/* Desktop background, wallpaper, and top status bar */
-	struct wlr_scene_rect *bg_rect;
-	struct wlr_scene_buffer *bg_wallpaper;
-	int bg_w, bg_h;
-	bool bg_hidden_by_layer;
+	/* Desktop wallpaper, brightness, theme, and top status bar settings */
+	char wallpaper_path[1024];
 	int scrim_pct;
+	int brightness_pct;
 	enum curve_theme_id theme;
-
-	struct wlr_scene_buffer *bar_node;
-	struct curve_bar_hitboxes bar_hits;
-	int bar_width;
 	bool no_bar;
-	bool bar_hidden_by_layer;
-	bool bar_hidden_by_fullscreen;
 	char last_clock_key[32];
 	struct wl_event_source *telemetry_timer;
 	struct wl_event_source *async_timer;
+	struct wl_event_source *wake_timer;
+	int wake_pass;
 	struct wl_event_source *sigint_src;
 	struct wl_event_source *sigterm_src;
 
@@ -176,6 +178,16 @@ struct curve_server {
 	struct wl_list layer_surfaces;
 	struct wlr_layer_surface_v1 *focused_layer;
 
+	/* ext-session-lock-v1 (swaylock) */
+	struct wlr_session_lock_manager_v1 *session_lock_mgr;
+	struct wl_listener new_session_lock;
+	struct curve_session_lock *cur_lock;
+	bool locked;
+
+	/* wlr-gamma-control-unstable-v1 & compositor brightness LUT */
+	struct wlr_gamma_control_manager_v1 *gamma_control_mgr;
+	struct wl_listener gamma_control_set_gamma;
+
 	/* Optional lazy XWayland bridge */
 	struct wlr_xwayland *xwayland;
 	struct wl_listener xwayland_ready;
@@ -198,7 +210,6 @@ struct curve_server {
 
 	enum curve_cursor_mode cursor_mode;
 	struct curve_view *grabbed_view;
-	struct curve_view *hovered_title_view;
 	double grab_x, grab_y;
 	struct wlr_box grab_geobox;
 	uint32_t resize_edges;
@@ -212,6 +223,7 @@ struct curve_server {
 
 	/* Outputs & output management */
 	struct wlr_output_layout *output_layout;
+	struct wlr_output *active_output;
 	struct wlr_output_manager_v1 *output_mgr;
 	struct wl_listener output_mgr_apply;
 	struct wl_listener output_mgr_test;
@@ -220,12 +232,28 @@ struct curve_server {
 	struct wl_listener output_power_set_mode;
 	struct wl_list outputs;
 	struct wl_listener new_output;
+	bool shutting_down;
 };
 
 struct curve_output {
 	struct wl_list link;
 	struct curve_server *server;
 	struct wlr_output *wlr_output;
+
+	/* Per-output scene nodes (multi-monitor desktop, bar, lock blackout, gamma fallback) */
+	struct wlr_scene_rect *bg_rect;
+	struct wlr_scene_buffer *bg_wallpaper;
+	struct wlr_scene_buffer *bar_node;
+	struct curve_bar_hitboxes bar_hits;
+	struct wlr_scene_rect *lock_bg_rect;
+	struct wlr_scene_rect *gamma_dim_rect;
+	struct wlr_scene_rect *wake_flash_rect;
+	bool bar_hidden_by_layer;
+	bool bg_hidden_by_layer;
+	bool bar_hidden_by_fullscreen;
+	bool gamma_dirty;
+	bool force_full_damage;
+
 	struct wl_listener frame;
 	struct wl_listener request_state;
 	struct wl_listener destroy;
@@ -242,6 +270,7 @@ struct curve_view {
 	struct wl_list link;      /* server->views (MRU) */
 	struct wl_list tile_link; /* server->tile_order */
 	struct curve_server *server;
+	struct wlr_output *output;
 	uint64_t id;
 	enum curve_view_type type;
 	struct wlr_xdg_toplevel *xdg_toplevel;
@@ -250,7 +279,6 @@ struct curve_view {
 
 	struct wlr_scene_tree *frame_tree;
 	struct wlr_scene_rect *border[4];
-	struct wlr_scene_buffer *titlebar_node;
 	struct wlr_scene_tree *xdg_tree;
 	struct wlr_scene_tree *content_tree;
 
@@ -262,9 +290,7 @@ struct curve_view {
 	bool fullscreen;
 	bool minimized;
 	bool floating;
-	bool frameless;
 	int workspace; /* 1..10 */
-	enum curve_title_btn hover_btn;
 
 	int x, y;
 	int width, height;
@@ -330,6 +356,24 @@ struct curve_layer_surface {
 	struct wl_listener destroy;
 };
 
+struct curve_lock_surface {
+	struct wl_list link;
+	struct curve_session_lock *parent;
+	struct wlr_session_lock_surface_v1 *lock_surface;
+	struct wlr_scene_tree *tree;
+	struct wl_listener map;
+	struct wl_listener destroy;
+};
+
+struct curve_session_lock {
+	struct curve_server *server;
+	struct wlr_session_lock_v1 *lock;
+	struct wl_list surfaces;
+	struct wl_listener new_surface;
+	struct wl_listener unlock;
+	struct wl_listener destroy;
+};
+
 struct curve_keyboard {
 	struct wl_list link;
 	struct curve_server *server;
@@ -342,6 +386,7 @@ struct curve_keyboard {
 /* Forward declarations */
 static void update_status_bar(struct curve_server *server);
 static void update_wallpaper(struct curve_server *server);
+static void update_lock_and_gamma_overlays(struct curve_server *server);
 static void focus_view(struct curve_view *view);
 static void focus_topmost_view(struct curve_server *server);
 static void view_update_decoration(struct curve_view *view);
@@ -355,6 +400,8 @@ static void set_layout_mode(struct curve_server *server, enum curve_layout_mode 
 static void toggle_maximize(struct curve_view *view);
 static void set_fullscreen(struct curve_view *view, bool fs);
 static void set_minimized(struct curve_view *view, bool min);
+static void process_cursor_motion(struct curve_server *server, uint32_t time_msec);
+static void wake_all_outputs(struct curve_server *server, bool schedule_retries);
 
 /* ---------- Custom Pixman-backed wlr_buffer ---------- */
 
@@ -406,32 +453,79 @@ static struct curve_pixel_buffer *pixel_buffer_create(int width, int height) {
 	return buf;
 }
 
-/* ---------- Utility helpers ---------- */
+/* ---------- Output & Utility Helpers ---------- */
+
+static struct curve_output *find_curve_output(struct curve_server *server,
+		const struct wlr_output *wlr_out) {
+	if (!wlr_out) return NULL;
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (out->wlr_output == wlr_out) return out;
+	}
+	return NULL;
+}
 
 static struct wlr_output *primary_output(struct curve_server *server) {
-	if (wl_list_empty(&server->outputs)) {
-		return NULL;
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (out->wlr_output && out->wlr_output->enabled) {
+			return out->wlr_output;
+		}
 	}
-	struct curve_output *out = wl_container_of(server->outputs.next, out, link);
-	return out->wlr_output;
+	if (!wl_list_empty(&server->outputs)) {
+		out = wl_container_of(server->outputs.next, out, link);
+		return out->wlr_output;
+	}
+	return NULL;
 }
 
-static void get_primary_output_size(struct curve_server *server, int *w, int *h) {
-	struct wlr_output *out = primary_output(server);
-	if (out) {
-		wlr_output_effective_resolution(out, w, h);
-	} else {
-		*w = 1024;
-		*h = 768;
+static struct wlr_output *get_active_output(struct curve_server *server) {
+	if (server->active_output && find_curve_output(server, server->active_output)) {
+		return server->active_output;
+	}
+	if (server->output_layout && server->cursor) {
+		struct wlr_output *co = wlr_output_layout_output_at(
+			server->output_layout, server->cursor->x, server->cursor->y);
+		if (co) {
+			server->active_output = co;
+			return co;
+		}
+	}
+	server->active_output = primary_output(server);
+	return server->active_output;
+}
+
+static void get_output_layout_box(struct curve_server *server,
+		struct wlr_output *wlr_out, struct wlr_box *box) {
+	memset(box, 0, sizeof(*box));
+	if (!wlr_out) {
+		box->width = 1024;
+		box->height = 768;
+		return;
+	}
+	if (server->output_layout) {
+		wlr_output_layout_get_box(server->output_layout, wlr_out, box);
+	}
+	if (box->width <= 0 || box->height <= 0) {
+		int w = 0, h = 0;
+		wlr_output_effective_resolution(wlr_out, &w, &h);
+		box->width = w > 0 ? w : 1024;
+		box->height = h > 0 ? h : 768;
 	}
 }
 
-static bool bar_is_visible(const struct curve_server *server) {
-	return !server->no_bar && !server->bar_hidden_by_layer && !server->bar_hidden_by_fullscreen;
+static bool bar_is_visible_on(const struct curve_server *server,
+		const struct curve_output *out) {
+	if (server->no_bar) return false;
+	if (out && (out->bar_hidden_by_layer || out->bar_hidden_by_fullscreen)) {
+		return false;
+	}
+	return true;
 }
 
-static int active_bar_height(const struct curve_server *server) {
-	return bar_is_visible(server) ? CURVE_BAR_HEIGHT : 0;
+static int active_bar_height_on(const struct curve_server *server,
+		const struct curve_output *out) {
+	return bar_is_visible_on(server, out) ? CURVE_BAR_HEIGHT : 0;
 }
 
 static const char *resolve_hotkey_bin(void) {
@@ -530,20 +624,13 @@ static const char *view_title_str(struct curve_view *view) {
 	return app[0] ? app : "Window";
 }
 
-static void view_refresh_frameless(struct curve_view *view) {
-	if (!view) return;
-	view->frameless = curve_is_frameless_terminal(view_app_id_str(view), view_title_str(view));
-}
-
-static int view_titlebar_h(const struct curve_view *view) {
-	if (!view || view->fullscreen || view->frameless) {
-		return 0;
-	}
-	return CURVE_TITLEBAR_HEIGHT;
-}
-
+/* Reserved outer border slot: 0px in fullscreen or tiled gapless mode, 2px otherwise */
 static int view_frame_border_w(const struct curve_view *view) {
 	if (!view || view->fullscreen) {
+		return 0;
+	}
+	if (!view->floating && !view->maximized &&
+			view->server->layout_mode == CURVE_LAYOUT_GAPLESS) {
 		return 0;
 	}
 	return BORDER_ACTIVE_W;
@@ -552,6 +639,15 @@ static int view_frame_border_w(const struct curve_view *view) {
 static bool view_is_visible(const struct curve_view *view) {
 	return view && view->mapped && !view->minimized &&
 		view->workspace == view->server->current_ws;
+}
+
+static struct wlr_output *view_effective_output(struct curve_view *view) {
+	if (view && view->output && find_curve_output(view->server, view->output)) {
+		return view->output;
+	}
+	struct wlr_output *act = get_active_output(view->server);
+	if (view) view->output = act;
+	return act;
 }
 
 static void view_set_activated(struct curve_view *view, bool activated) {
@@ -595,12 +691,11 @@ static void view_configure_geometry(struct curve_view *view, int w, int h) {
 	if (w < MIN_WIN_WIDTH) w = MIN_WIN_WIDTH;
 	if (h < MIN_WIN_HEIGHT) h = MIN_WIN_HEIGHT;
 	int bw = view_frame_border_w(view);
-	int tbh = view_titlebar_h(view);
 	if (view->type == CURVE_VIEW_XWAYLAND) {
 		if (view->xsurface) {
 			wlr_xwayland_surface_configure(view->xsurface,
 				(int16_t)(view->x + bw),
-				(int16_t)(view->y + bw + tbh),
+				(int16_t)(view->y + bw),
 				(uint16_t)w, (uint16_t)h);
 		}
 	} else if (view->xdg_toplevel) {
@@ -658,44 +753,96 @@ static uint32_t compute_ws_occupied(struct curve_server *server) {
 	return mask;
 }
 
-/* ---------- Wallpaper & Top Status Bar ---------- */
+/* ---------- Per-Output Wallpaper, Top Bar, Lock Blackout, and Gamma Dim ---------- */
+
+static void update_lock_and_gamma_overlays(struct curve_server *server) {
+	int pct = server->brightness_pct;
+	if (pct < 5) pct = 5;
+	if (pct > 100) pct = 100;
+
+	float lock_col[4] = { 0x18 / 255.0f, 0x14 / 255.0f, 0x16 / 255.0f, 1.0f };
+	float dim_alpha = (float)(100 - pct) / 100.0f;
+	float dim_col[4] = { 0.0f, 0.0f, 0.0f, dim_alpha };
+
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (!out->wlr_output || !out->wlr_output->enabled) continue;
+		struct wlr_box box = {0};
+		get_output_layout_box(server, out->wlr_output, &box);
+		if (box.width <= 0 || box.height <= 0) continue;
+
+		if (!out->lock_bg_rect) {
+			out->lock_bg_rect = wlr_scene_rect_create(
+				server->layer_lock, box.width, box.height, lock_col);
+		} else {
+			wlr_scene_rect_set_size(out->lock_bg_rect, box.width, box.height);
+			wlr_scene_rect_set_color(out->lock_bg_rect, lock_col);
+		}
+		wlr_scene_node_set_position(&out->lock_bg_rect->node, box.x, box.y);
+		wlr_scene_node_lower_to_bottom(&out->lock_bg_rect->node);
+		wlr_scene_node_set_enabled(&out->lock_bg_rect->node, server->locked);
+
+		size_t gamma_sz = wlr_output_get_gamma_size(out->wlr_output);
+		bool need_scene_dim = (gamma_sz == 0 && pct < 100);
+		if (!out->gamma_dim_rect) {
+			out->gamma_dim_rect = wlr_scene_rect_create(
+				server->layer_gamma, box.width, box.height, dim_col);
+		} else {
+			wlr_scene_rect_set_size(out->gamma_dim_rect, box.width, box.height);
+			wlr_scene_rect_set_color(out->gamma_dim_rect, dim_col);
+		}
+		wlr_scene_node_set_position(&out->gamma_dim_rect->node, box.x, box.y);
+		wlr_scene_node_set_enabled(&out->gamma_dim_rect->node, need_scene_dim);
+
+		out->gamma_dirty = true;
+		wlr_output_schedule_frame(out->wlr_output);
+	}
+}
 
 static void update_wallpaper(struct curve_server *server) {
-	int out_w, out_h;
-	get_primary_output_size(server, &out_w, &out_h);
-	if (out_w <= 0 || out_h <= 0) return;
-
 	const struct curve_palette *pal = curve_palette_get(server->theme);
-	if (server->bg_rect) {
-		float bgf[4];
-		curve_argb_to_float4(pal->bg_backdrop, bgf);
-		wlr_scene_rect_set_size(server->bg_rect, out_w, out_h);
-		wlr_scene_rect_set_color(server->bg_rect, bgf);
-	}
+	float bgf[4];
+	curve_argb_to_float4(pal->bg_backdrop, bgf);
+	const char *wp_path = server->wallpaper_path[0]
+		? server->wallpaper_path : CURVE_WALLPAPER_DEFAULT;
 
-	if (server->bg_hidden_by_layer) {
-		if (server->bg_wallpaper) {
-			wlr_scene_node_set_enabled(&server->bg_wallpaper->node, false);
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (!out->wlr_output || !out->wlr_output->enabled) continue;
+		struct wlr_box box = {0};
+		get_output_layout_box(server, out->wlr_output, &box);
+		if (box.width <= 0 || box.height <= 0) continue;
+
+		if (!out->bg_rect) {
+			out->bg_rect = wlr_scene_rect_create(
+				server->layer_bg, box.width, box.height, bgf);
+		} else {
+			wlr_scene_rect_set_size(out->bg_rect, box.width, box.height);
+			wlr_scene_rect_set_color(out->bg_rect, bgf);
 		}
-		return;
+		wlr_scene_node_set_position(&out->bg_rect->node, box.x, box.y);
+
+		if (out->bg_hidden_by_layer) {
+			if (out->bg_wallpaper) {
+				wlr_scene_node_set_enabled(&out->bg_wallpaper->node, false);
+			}
+			continue;
+		}
+
+		struct curve_pixel_buffer *buf = pixel_buffer_create(box.width, box.height);
+		if (!buf) continue;
+		ui_render_wallpaper(wp_path, box.width, box.height,
+			server->scrim_pct, server->theme, buf->pixels);
+
+		if (!out->bg_wallpaper) {
+			out->bg_wallpaper = wlr_scene_buffer_create(server->layer_bg, &buf->base);
+		} else {
+			wlr_scene_buffer_set_buffer(out->bg_wallpaper, &buf->base);
+		}
+		wlr_scene_node_set_position(&out->bg_wallpaper->node, box.x, box.y);
+		wlr_scene_node_set_enabled(&out->bg_wallpaper->node, true);
+		wlr_buffer_drop(&buf->base);
 	}
-
-	struct curve_pixel_buffer *buf = pixel_buffer_create(out_w, out_h);
-	if (!buf) return;
-
-	const char *wp_path = getenv("CURVEWM_WALLPAPER");
-	ui_render_wallpaper(wp_path, out_w, out_h, server->scrim_pct, server->theme, buf->pixels);
-
-	if (!server->bg_wallpaper) {
-		server->bg_wallpaper = wlr_scene_buffer_create(server->layer_bg, &buf->base);
-		wlr_scene_node_set_position(&server->bg_wallpaper->node, 0, 0);
-	} else {
-		wlr_scene_buffer_set_buffer(server->bg_wallpaper, &buf->base);
-	}
-	wlr_scene_node_set_enabled(&server->bg_wallpaper->node, true);
-	server->bg_w = out_w;
-	server->bg_h = out_h;
-	wlr_buffer_drop(&buf->base);
 }
 
 static void format_clock_key(char *buf, size_t len) {
@@ -710,21 +857,6 @@ static void format_clock_key(char *buf, size_t len) {
 }
 
 static void update_status_bar(struct curve_server *server) {
-	int out_w, out_h;
-	get_primary_output_size(server, &out_w, &out_h);
-	if (out_w <= 0) return;
-
-	if (!bar_is_visible(server)) {
-		if (server->bar_node) {
-			wlr_scene_node_set_enabled(&server->bar_node->node, false);
-		}
-		memset(&server->bar_hits, 0, sizeof(server->bar_hits));
-		return;
-	}
-
-	struct curve_pixel_buffer *buf = pixel_buffer_create(out_w, CURVE_BAR_HEIGHT);
-	if (!buf) return;
-
 	format_clock_key(server->last_clock_key, sizeof(server->last_clock_key));
 
 	struct curve_view *fv = focused_view(server);
@@ -741,17 +873,35 @@ static void update_status_bar(struct curve_server *server) {
 	st.focused_title = fv ? view_title_str(fv) : NULL;
 	st.telemetry = &server->telemetry.data;
 
-	bar_render(buf->pixels, out_w, CURVE_BAR_HEIGHT, &server->fonts, &st, &server->bar_hits);
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (!out->wlr_output || !out->wlr_output->enabled) continue;
+		struct wlr_box box = {0};
+		get_output_layout_box(server, out->wlr_output, &box);
+		if (box.width <= 0) continue;
 
-	if (!server->bar_node) {
-		server->bar_node = wlr_scene_buffer_create(server->layer_bar, &buf->base);
-		wlr_scene_node_set_position(&server->bar_node->node, 0, 0);
-	} else {
-		wlr_scene_buffer_set_buffer(server->bar_node, &buf->base);
+		if (!bar_is_visible_on(server, out)) {
+			if (out->bar_node) {
+				wlr_scene_node_set_enabled(&out->bar_node->node, false);
+			}
+			memset(&out->bar_hits, 0, sizeof(out->bar_hits));
+			continue;
+		}
+
+		struct curve_pixel_buffer *buf = pixel_buffer_create(box.width, CURVE_BAR_HEIGHT);
+		if (!buf) continue;
+		bar_render(buf->pixels, box.width, CURVE_BAR_HEIGHT,
+			&server->fonts, &st, &out->bar_hits);
+
+		if (!out->bar_node) {
+			out->bar_node = wlr_scene_buffer_create(server->layer_bar, &buf->base);
+		} else {
+			wlr_scene_buffer_set_buffer(out->bar_node, &buf->base);
+		}
+		wlr_scene_node_set_position(&out->bar_node->node, box.x, box.y);
+		wlr_scene_node_set_enabled(&out->bar_node->node, true);
+		wlr_buffer_drop(&buf->base);
 	}
-	wlr_scene_node_set_enabled(&server->bar_node->node, true);
-	server->bar_width = out_w;
-	wlr_buffer_drop(&buf->base);
 }
 
 static int async_drain_callback(void *data) {
@@ -780,13 +930,12 @@ static int telemetry_timer_callback(void *data) {
 	return 0;
 }
 
-/* ---------- Window Decorations (Frameless Terminal + 36px Matte SSD) ---------- */
+/* ---------- Frameless Window Borders (2px #EA8383 active / 1px inactive / 0px gapless) ---------- */
 
 static void view_update_decoration(struct curve_view *view) {
 	if (!view || !view->frame_tree) {
 		return;
 	}
-	view_refresh_frameless(view);
 
 	struct wlr_box geo = {0};
 	view_get_geometry(view, &geo);
@@ -798,9 +947,8 @@ static void view_update_decoration(struct curve_view *view) {
 	view->geo_y = geo.y;
 
 	int bw = view_frame_border_w(view);
-	int tbh = view_titlebar_h(view);
 	int total_w = w + 2 * bw;
-	int total_h = h + tbh + 2 * bw;
+	int total_h = h + 2 * bw;
 
 	const struct curve_palette *pal = curve_palette_get(view->server->theme);
 	float bcol[4];
@@ -832,41 +980,27 @@ static void view_update_decoration(struct curve_view *view) {
 	}
 
 	if (view->xdg_tree) {
-		wlr_scene_node_set_position(&view->xdg_tree->node, bw, bw + tbh);
+		wlr_scene_node_set_position(&view->xdg_tree->node, bw, bw);
 	} else if (view->content_tree) {
-		wlr_scene_node_set_position(&view->content_tree->node, bw, bw + tbh);
-	}
-
-	if (tbh <= 0) {
-		wlr_scene_node_set_enabled(&view->titlebar_node->node, false);
-		return;
-	}
-
-	struct curve_pixel_buffer *tb = pixel_buffer_create(w, tbh);
-	if (tb) {
-		bar_draw_titlebar(tb->pixels, w, tbh, &view->server->fonts,
-			view->server->theme, view->focused, view->maximized,
-			view->hover_btn, view_app_id_str(view), view_title_str(view));
-		wlr_scene_buffer_set_buffer(view->titlebar_node, &tb->base);
-		wlr_scene_node_set_position(&view->titlebar_node->node, bw, bw);
-		wlr_scene_node_set_enabled(&view->titlebar_node->node, true);
-		wlr_buffer_drop(&tb->base);
+		wlr_scene_node_set_position(&view->content_tree->node, bw, bw);
 	}
 }
 
-/* ---------- Workspace & Hybrid 3-Mode Layout Engine ---------- */
+/* ---------- Multi-Monitor Workspace & Hybrid 3-Mode Layout Engine ---------- */
 
 static void arrange_workspace(struct curve_server *server) {
-	int out_w, out_h;
-	get_primary_output_size(server, &out_w, &out_h);
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		out->bar_hidden_by_fullscreen = false;
+	}
 
-	/* Check if any visible view on current workspace is fullscreen */
-	bool has_fs = false;
 	struct curve_view *v;
 	wl_list_for_each(v, &server->views, link) {
+		struct wlr_output *vo = view_effective_output(v);
+		struct curve_output *co = find_curve_output(server, vo);
 		bool vis = view_is_visible(v);
-		if (vis && v->fullscreen) {
-			has_fs = true;
+		if (vis && v->fullscreen && co) {
+			co->bar_hidden_by_fullscreen = true;
 		}
 		if (v->frame_tree) {
 			wlr_scene_node_set_enabled(&v->frame_tree->node, vis);
@@ -877,69 +1011,75 @@ static void arrange_workspace(struct curve_server *server) {
 			}
 		}
 	}
-	server->bar_hidden_by_fullscreen = has_fs;
-	int bar_h = active_bar_height(server);
 
-	/* Position fullscreen and maximized visible views first */
-	struct curve_view *tiled[MAX_TILED_VIEWS];
-	int ntiled = 0;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (!out->wlr_output || !out->wlr_output->enabled) continue;
+		struct wlr_box obox = {0};
+		get_output_layout_box(server, out->wlr_output, &obox);
+		int bar_h = active_bar_height_on(server, out);
 
-	wl_list_for_each(v, &server->tile_order, tile_link) {
-		if (!view_is_visible(v)) continue;
-		view_refresh_frameless(v);
-		if (v->fullscreen) {
-			v->x = 0;
-			v->y = 0;
-			wlr_scene_node_set_position(&v->frame_tree->node, 0, 0);
-			view_configure_geometry(v, out_w, out_h);
-			view_update_decoration(v);
-			continue;
-		}
-		if (v->maximized) {
-			int bw = view_frame_border_w(v);
-			int tbh = view_titlebar_h(v);
-			int cw = out_w - 2 * bw;
-			int ch = out_h - bar_h - tbh - 2 * bw;
-			if (cw < MIN_WIN_WIDTH) cw = MIN_WIN_WIDTH;
-			if (ch < MIN_WIN_HEIGHT) ch = MIN_WIN_HEIGHT;
-			v->x = 0;
-			v->y = bar_h;
-			wlr_scene_node_set_position(&v->frame_tree->node, v->x, v->y);
-			view_configure_geometry(v, cw, ch);
-			view_update_decoration(v);
-			continue;
-		}
-		if (!v->floating && server->layout_mode != CURVE_LAYOUT_FLOATING) {
-			if (ntiled < MAX_TILED_VIEWS) {
-				tiled[ntiled++] = v;
+		struct curve_view *tiled[MAX_TILED_VIEWS];
+		int ntiled = 0;
+
+		wl_list_for_each(v, &server->tile_order, tile_link) {
+			if (!view_is_visible(v) || view_effective_output(v) != out->wlr_output) {
+				continue;
 			}
-		} else {
-			if (v->y < bar_h) {
-				v->y = bar_h;
+			if (v->fullscreen) {
+				v->x = obox.x;
+				v->y = obox.y;
 				wlr_scene_node_set_position(&v->frame_tree->node, v->x, v->y);
+				view_configure_geometry(v, obox.width, obox.height);
+				view_update_decoration(v);
+				continue;
 			}
-			view_update_decoration(v);
-		}
-	}
-
-	if (ntiled > 0 && server->layout_mode != CURVE_LAYOUT_FLOATING) {
-		struct curve_rect usable = { 0, bar_h, out_w, out_h > bar_h ? out_h - bar_h : out_h };
-		struct curve_rect rects[MAX_TILED_VIEWS];
-		if (curve_layout_compute(server->layout_mode, usable, ntiled,
-				server->master_ratio, rects)) {
-			for (int i = 0; i < ntiled; i++) {
-				struct curve_view *tv = tiled[i];
-				int bw = view_frame_border_w(tv);
-				int tbh = view_titlebar_h(tv);
-				int cw = rects[i].w - 2 * bw;
-				int ch = rects[i].h - tbh - 2 * bw;
+			if (v->maximized) {
+				int bw = view_frame_border_w(v);
+				int cw = obox.width - 2 * bw;
+				int ch = obox.height - bar_h - 2 * bw;
 				if (cw < MIN_WIN_WIDTH) cw = MIN_WIN_WIDTH;
 				if (ch < MIN_WIN_HEIGHT) ch = MIN_WIN_HEIGHT;
-				tv->x = rects[i].x;
-				tv->y = rects[i].y;
-				wlr_scene_node_set_position(&tv->frame_tree->node, tv->x, tv->y);
-				view_configure_geometry(tv, cw, ch);
-				view_update_decoration(tv);
+				v->x = obox.x;
+				v->y = obox.y + bar_h;
+				wlr_scene_node_set_position(&v->frame_tree->node, v->x, v->y);
+				view_configure_geometry(v, cw, ch);
+				view_update_decoration(v);
+				continue;
+			}
+			if (!v->floating && server->layout_mode != CURVE_LAYOUT_FLOATING) {
+				if (ntiled < MAX_TILED_VIEWS) {
+					tiled[ntiled++] = v;
+				}
+			} else {
+				if (v->y < obox.y + bar_h) {
+					v->y = obox.y + bar_h;
+					wlr_scene_node_set_position(&v->frame_tree->node, v->x, v->y);
+				}
+				view_update_decoration(v);
+			}
+		}
+
+		if (ntiled > 0 && server->layout_mode != CURVE_LAYOUT_FLOATING) {
+			struct curve_rect usable = {
+				obox.x, obox.y + bar_h, obox.width,
+				obox.height > bar_h ? obox.height - bar_h : obox.height
+			};
+			struct curve_rect rects[MAX_TILED_VIEWS];
+			if (curve_layout_compute(server->layout_mode, usable, ntiled,
+					server->master_ratio, rects)) {
+				for (int i = 0; i < ntiled; i++) {
+					struct curve_view *tv = tiled[i];
+					int bw = view_frame_border_w(tv);
+					int cw = rects[i].w - 2 * bw;
+					int ch = rects[i].h - 2 * bw;
+					if (cw < MIN_WIN_WIDTH) cw = MIN_WIN_WIDTH;
+					if (ch < MIN_WIN_HEIGHT) ch = MIN_WIN_HEIGHT;
+					tv->x = rects[i].x;
+					tv->y = rects[i].y;
+					wlr_scene_node_set_position(&tv->frame_tree->node, tv->x, tv->y);
+					view_configure_geometry(tv, cw, ch);
+					view_update_decoration(tv);
+				}
 			}
 		}
 	}
@@ -950,17 +1090,40 @@ static void arrange_workspace(struct curve_server *server) {
 
 /* ---------- Focus & Window Actions ---------- */
 
+static void focus_lock_surface_if_any(struct curve_server *server) {
+	if (!server->locked || !server->cur_lock) return;
+	struct curve_lock_surface *ls;
+	wl_list_for_each(ls, &server->cur_lock->surfaces, link) {
+		if (ls->lock_surface && ls->lock_surface->surface &&
+				ls->lock_surface->surface->mapped) {
+			struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
+			if (kb) {
+				wlr_seat_keyboard_notify_enter(server->seat,
+					ls->lock_surface->surface,
+					kb->keycodes, kb->num_keycodes, &kb->modifiers);
+			}
+			return;
+		}
+	}
+}
+
 static void focus_view(struct curve_view *view) {
 	if (!view || !view_is_visible(view)) {
 		return;
 	}
 	struct curve_server *server = view->server;
+	if (server->locked) {
+		return;
+	}
 	if (server->focused_layer &&
 			server->focused_layer->current.keyboard_interactive ==
 			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
 		return;
 	}
 	server->focused_layer = NULL;
+
+	struct wlr_output *vo = view_effective_output(view);
+	if (vo) server->active_output = vo;
 
 	struct wlr_seat *seat = server->seat;
 	struct wlr_surface *prev_surface = seat->keyboard_state.focused_surface;
@@ -1003,18 +1166,31 @@ static void focus_view(struct curve_view *view) {
 }
 
 static void focus_topmost_view(struct curve_server *server) {
+	if (server->locked) {
+		focus_lock_surface_if_any(server);
+		return;
+	}
+	struct wlr_output *act = get_active_output(server);
 	struct curve_view *v;
+	if (act) {
+		wl_list_for_each(v, &server->views, link) {
+			if (view_is_visible(v) && view_effective_output(v) == act) {
+				focus_view(v);
+				return;
+			}
+		}
+	}
 	wl_list_for_each(v, &server->views, link) {
 		if (view_is_visible(v)) {
 			focus_view(v);
 			return;
 		}
 	}
-	/* Clear focus on all views */
 	wl_list_for_each(v, &server->views, link) {
 		if (v->focused) {
 			v->focused = false;
 			view_set_activated(v, false);
+			view_update_decoration(v);
 		}
 	}
 	wlr_seat_keyboard_clear_focus(server->seat);
@@ -1038,6 +1214,38 @@ static void focus_cycle_tile(struct curve_server *server, int dir) {
 	}
 	int next = (cur < 0) ? 0 : ((cur + dir + n) % n);
 	focus_view(vis[next]);
+}
+
+static void focus_output_cycle(struct curve_server *server, int dir, bool move_win) {
+	struct wlr_output *outs[CURVE_MAX_OUTPUTS];
+	int n = 0, cur = -1;
+	struct wlr_output *act = get_active_output(server);
+	struct curve_output *co;
+	wl_list_for_each(co, &server->outputs, link) {
+		if (!co->wlr_output || !co->wlr_output->enabled) continue;
+		if (co->wlr_output == act) cur = n;
+		if (n < CURVE_MAX_OUTPUTS) outs[n++] = co->wlr_output;
+	}
+	if (n <= 1) return;
+	int next = (cur < 0) ? 0 : ((cur + dir + n) % n);
+	struct wlr_output *target = outs[next];
+
+	struct curve_view *fv = focused_view(server);
+	if (move_win && fv) {
+		fv->output = target;
+		server->active_output = target;
+		arrange_workspace(server);
+		focus_view(fv);
+		return;
+	}
+	server->active_output = target;
+	struct wlr_box box = {0};
+	get_output_layout_box(server, target, &box);
+	if (box.width > 0 && box.height > 0) {
+		wlr_cursor_warp_closest(server->cursor, NULL,
+			box.x + box.width * 0.5, box.y + box.height * 0.5);
+	}
+	focus_topmost_view(server);
 }
 
 static void promote_focused_to_master(struct curve_server *server) {
@@ -1080,7 +1288,6 @@ static void move_focused_to_workspace(struct curve_server *server, int ws) {
 static void set_layout_mode(struct curve_server *server, enum curve_layout_mode mode) {
 	server->layout_mode = mode;
 	if (mode != CURVE_LAYOUT_FLOATING) {
-		/* Unfloat non-minimized views on current ws so tiling applies immediately */
 		struct curve_view *v;
 		wl_list_for_each(v, &server->views, link) {
 			if (view_is_visible(v)) {
@@ -1104,9 +1311,13 @@ static void toggle_maximize(struct curve_view *view) {
 		view->maximized = false;
 		view_set_maximized_state(view, false);
 		if (view->floating || view->server->layout_mode == CURVE_LAYOUT_FLOATING) {
-			int bar_h = active_bar_height(view->server);
+			struct wlr_output *vo = view_effective_output(view);
+			struct curve_output *co = find_curve_output(view->server, vo);
+			struct wlr_box obox = {0};
+			get_output_layout_box(view->server, vo, &obox);
+			int min_y = obox.y + active_bar_height_on(view->server, co);
 			view->x = view->saved_box.x;
-			view->y = view->saved_box.y < bar_h ? bar_h : view->saved_box.y;
+			view->y = view->saved_box.y < min_y ? min_y : view->saved_box.y;
 			wlr_scene_node_set_position(&view->frame_tree->node, view->x, view->y);
 			view_configure_geometry(view,
 				view->saved_box.width > 0 ? view->saved_box.width : 800,
@@ -1131,9 +1342,13 @@ static void set_fullscreen(struct curve_view *view, bool fs) {
 		view->floating = view->saved_fs_floating;
 		view_set_fullscreen_state(view, false);
 		if (view->floating || view->server->layout_mode == CURVE_LAYOUT_FLOATING) {
-			int bar_h = active_bar_height(view->server);
+			struct wlr_output *vo = view_effective_output(view);
+			struct curve_output *co = find_curve_output(view->server, vo);
+			struct wlr_box obox = {0};
+			get_output_layout_box(view->server, vo, &obox);
+			int min_y = obox.y + active_bar_height_on(view->server, co);
 			view->x = view->saved_fs_box.x;
-			view->y = view->saved_fs_box.y < bar_h ? bar_h : view->saved_fs_box.y;
+			view->y = view->saved_fs_box.y < min_y ? min_y : view->saved_fs_box.y;
 			wlr_scene_node_set_position(&view->frame_tree->node, view->x, view->y);
 			view_configure_geometry(view,
 				view->saved_fs_box.width > 0 ? view->saved_fs_box.width : 800,
@@ -1162,7 +1377,8 @@ static void set_minimized(struct curve_view *view, bool min) {
 
 static void build_status_snapshot(struct curve_server *server,
 		struct curve_status_snapshot *st,
-		const char *apps_ptrs[64], char apps_buf[64][64]) {
+		const char *apps_ptrs[64], char apps_buf[64][64],
+		struct curve_output_info out_infos[CURVE_MAX_OUTPUTS]) {
 	memset(st, 0, sizeof(*st));
 	st->backend = "wayland";
 	st->ws = server->current_ws;
@@ -1170,8 +1386,51 @@ static void build_status_snapshot(struct curve_server *server,
 	st->layout = curve_layout_name(server->layout_mode);
 	st->theme = (server->theme == CURVE_THEME_LIGHT) ? "light" : "dark";
 	st->scrim = server->scrim_pct;
+	st->brightness = server->brightness_pct;
+	st->wallpaper = server->wallpaper_path;
 	st->bar_height = CURVE_BAR_HEIGHT;
-	st->bar_visible = bar_is_visible(server) ? 1 : 0;
+
+	struct wlr_output *act_wlr = get_active_output(server);
+	struct curve_output *act_co = find_curve_output(server, act_wlr);
+	st->bar_visible = bar_is_visible_on(server, act_co) ? 1 : 0;
+
+	int nout = 0;
+	int act_idx = 0;
+	struct curve_output *co;
+	wl_list_for_each(co, &server->outputs, link) {
+		if (!co->wlr_output || !co->wlr_output->enabled) continue;
+		if (nout >= CURVE_MAX_OUTPUTS) break;
+		struct wlr_box box = {0};
+		get_output_layout_box(server, co->wlr_output, &box);
+		struct curve_output_info *oi = &out_infos[nout];
+		memset(oi, 0, sizeof(*oi));
+		snprintf(oi->name, sizeof(oi->name), "%s",
+			(co->wlr_output->name && co->wlr_output->name[0])
+				? co->wlr_output->name : "WL-0");
+		oi->x = box.x;
+		oi->y = box.y;
+		oi->w = box.width;
+		oi->h = box.height;
+		oi->focused = (co->wlr_output == act_wlr) ? 1 : 0;
+		if (oi->focused) act_idx = nout;
+		nout++;
+	}
+	if (nout == 0) {
+		memset(&out_infos[0], 0, sizeof(out_infos[0]));
+		snprintf(out_infos[0].name, sizeof(out_infos[0].name), "WL-0");
+		out_infos[0].w = 1024;
+		out_infos[0].h = 768;
+		out_infos[0].focused = 1;
+		nout = 1;
+		act_idx = 0;
+	}
+	st->outputs = out_infos;
+	st->output_count = nout;
+	st->active_output = out_infos[act_idx].name;
+	st->active_output_x = out_infos[act_idx].x;
+	st->active_output_y = out_infos[act_idx].y;
+	st->active_output_w = out_infos[act_idx].w;
+	st->active_output_h = out_infos[act_idx].h;
 
 	struct curve_view *fv = focused_view(server);
 	if (fv) {
@@ -1265,9 +1524,10 @@ static void ipc_notify_subscribers(struct curve_server *server) {
 	struct curve_status_snapshot st;
 	const char *apps_ptrs[64];
 	char apps_buf[64][64];
-	build_status_snapshot(server, &st, apps_ptrs, apps_buf);
+	struct curve_output_info out_infos[CURVE_MAX_OUTPUTS];
+	build_status_snapshot(server, &st, apps_ptrs, apps_buf, out_infos);
 
-	char json[4096];
+	char json[8192];
 	int len = curve_format_status_json(json, sizeof(json), &st);
 	if (len <= 0) return;
 
@@ -1294,14 +1554,26 @@ static int parse_ws_arg(int cur, const char *arg) {
 	return -1;
 }
 
+static int parse_brightness_arg(int cur, const char *arg) {
+	if (!arg || !*arg) return cur;
+	int v = cur;
+	if (arg[0] == '+' || arg[0] == '-') {
+		v = cur + atoi(arg);
+	} else {
+		v = atoi(arg);
+	}
+	if (v < 5) v = 5;
+	if (v > 100) v = 100;
+	return v;
+}
+
 static void ipc_handle_client(struct curve_server *server, int cfd) {
-	/* Read single newline-terminated command with short poll timeout */
 	struct pollfd pfd = { .fd = cfd, .events = POLLIN };
 	if (poll(&pfd, 1, 200) <= 0) {
 		close(cfd);
 		return;
 	}
-	char line[512];
+	char line[2048];
 	ssize_t n = read(cfd, line, sizeof(line) - 1);
 	if (n <= 0) {
 		close(cfd);
@@ -1311,7 +1583,27 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 	char *nl = strpbrk(line, "\r\n");
 	if (nl) *nl = '\0';
 
-	/* Tokenize up to 4 args */
+	/* Preserve spaces in file path for wallpaper <path> */
+	char *raw = line;
+	while (*raw && isspace((unsigned char)*raw)) raw++;
+	if (strncmp(raw, "wallpaper", 9) == 0 && isspace((unsigned char)raw[9])) {
+		const char *arg = raw + 9;
+		while (*arg && isspace((unsigned char)*arg)) arg++;
+		char resolved[1024];
+		if (!ui_expand_wallpaper_path(arg, resolved, sizeof(resolved))) {
+			ipc_send_str(cfd, "ERR invalid_wallpaper\n");
+			close(cfd);
+			return;
+		}
+		snprintf(server->wallpaper_path, sizeof(server->wallpaper_path), "%s", resolved);
+		ui_save_wallpaper_config(server->wallpaper_path);
+		update_wallpaper(server);
+		ipc_notify_subscribers(server);
+		ipc_send_str(cfd, "OK\n");
+		close(cfd);
+		return;
+	}
+
 	char *tok[4] = { NULL, NULL, NULL, NULL };
 	int ntok = 0;
 	char *p = line;
@@ -1332,8 +1624,9 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 		struct curve_status_snapshot st;
 		const char *apps_ptrs[64];
 		char apps_buf[64][64];
-		build_status_snapshot(server, &st, apps_ptrs, apps_buf);
-		char out[4096];
+		struct curve_output_info out_infos[CURVE_MAX_OUTPUTS];
+		build_status_snapshot(server, &st, apps_ptrs, apps_buf, out_infos);
+		char out[8192];
 		if (ntok >= 2 && (strcmp(tok[1], "json") == 0 || strcmp(tok[1], "--json") == 0)) {
 			curve_format_status_json(out, sizeof(out), &st);
 		} else {
@@ -1362,8 +1655,9 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 		struct curve_status_snapshot st;
 		const char *apps_ptrs[64];
 		char apps_buf[64][64];
-		build_status_snapshot(server, &st, apps_ptrs, apps_buf);
-		char json[4096];
+		struct curve_output_info out_infos[CURVE_MAX_OUTPUTS];
+		build_status_snapshot(server, &st, apps_ptrs, apps_buf, out_infos);
+		char json[8192];
 		curve_format_status_json(json, sizeof(json), &st);
 		ipc_send_str(cfd, json);
 		server->ipc_subs[slot].fd = cfd;
@@ -1459,7 +1753,6 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 	} else if (strcmp(tok[0], "minimize") == 0) {
 		struct curve_view *fv = focused_view(server);
 		if (ntok >= 2 && strcmp(tok[1], "off") == 0) {
-			/* Restore first minimized view on current ws */
 			struct curve_view *v;
 			wl_list_for_each(v, &server->views, link) {
 				if (v->mapped && v->minimized && v->workspace == server->current_ws) {
@@ -1492,6 +1785,14 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 			fv->floating = !fv->floating;
 			arrange_workspace(server);
 		}
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "brightness") == 0 && ntok >= 2) {
+		server->brightness_pct = parse_brightness_arg(server->brightness_pct, tok[1]);
+		update_lock_and_gamma_overlays(server);
+		ipc_notify_subscribers(server);
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "wake-outputs") == 0) {
+		wake_all_outputs(server, true);
 		ipc_send_str(cfd, "OK\n");
 	} else if (strcmp(tok[0], "scrim") == 0 && ntok >= 2) {
 		int v = atoi(tok[1]);
@@ -1532,7 +1833,6 @@ static int ipc_accept_cb(int fd, uint32_t mask, void *data) {
 	for (;;) {
 		int cfd = accept(fd, NULL, NULL);
 		if (cfd < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK) break;
 			break;
 		}
 		fcntl(cfd, F_SETFD, FD_CLOEXEC);
@@ -1601,7 +1901,8 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 		&keyboard->wlr_keyboard->modifiers);
 }
 
-static bool handle_media_key(uint32_t mods, xkb_keysym_t sym, uint32_t evdev_code) {
+static bool handle_media_key(bool locked, uint32_t mods,
+		xkb_keysym_t sym, uint32_t evdev_code) {
 	bool shift = (mods & WLR_MODIFIER_SHIFT) != 0;
 
 	switch (sym) {
@@ -1617,7 +1918,7 @@ static bool handle_media_key(uint32_t mods, xkb_keysym_t sym, uint32_t evdev_cod
 	case XKB_KEY_XF86MonBrightnessDown:spawn_hotkey("bright-down"); return true;
 	case XKB_KEY_Print:
 	case XKB_KEY_Sys_Req:
-		spawn_hotkey(shift ? "screenshot-region" : "screenshot");
+		if (!locked) spawn_hotkey(shift ? "screenshot-region" : "screenshot");
 		return true;
 	default:
 		break;
@@ -1634,7 +1935,7 @@ static bool handle_media_key(uint32_t mods, xkb_keysym_t sym, uint32_t evdev_cod
 	case KEY_BRIGHTNESSUP:   spawn_hotkey("bright-up"); return true;
 	case KEY_BRIGHTNESSDOWN: spawn_hotkey("bright-down"); return true;
 	case KEY_SYSRQ:
-		spawn_hotkey(shift ? "screenshot-region" : "screenshot");
+		if (!locked) spawn_hotkey(shift ? "screenshot-region" : "screenshot");
 		return true;
 	default:
 		return false;
@@ -1689,6 +1990,14 @@ static bool handle_alt_keybinding(struct curve_server *server, uint32_t mods,
 			promote_focused_to_master(server);
 			return true;
 		}
+		if (sym == XKB_KEY_comma || sym == XKB_KEY_less) {
+			focus_output_cycle(server, -1, true);
+			return true;
+		}
+		if (sym == XKB_KEY_period || sym == XKB_KEY_greater) {
+			focus_output_cycle(server, +1, true);
+			return true;
+		}
 		return false;
 	}
 
@@ -1735,6 +2044,12 @@ static bool handle_alt_keybinding(struct curve_server *server, uint32_t mods,
 	case XKB_KEY_k:
 	case XKB_KEY_K:
 		focus_cycle_tile(server, -1);
+		return true;
+	case XKB_KEY_comma:
+		focus_output_cycle(server, -1, false);
+		return true;
+	case XKB_KEY_period:
+		focus_output_cycle(server, +1, false);
 		return true;
 	case XKB_KEY_q:
 	case XKB_KEY_Q: {
@@ -1808,32 +2123,34 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		}
 
 		for (int i = 0; i < nsyms; i++) {
-			if (handle_media_key(mods, syms[i], 0)) {
+			if (handle_media_key(server->locked, mods, syms[i], 0)) {
 				handled = true;
 				break;
 			}
 		}
-		if (!handled && handle_media_key(mods, XKB_KEY_NoSymbol, event->keycode)) {
+		if (!handled && handle_media_key(server->locked, mods, XKB_KEY_NoSymbol, event->keycode)) {
 			handled = true;
 		}
 
-		/* Ctrl+K command palette (only when Ctrl without Alt/Shift/Logo) */
-		if (!handled && (mods & WLR_MODIFIER_CTRL) &&
-				!(mods & (WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT | WLR_MODIFIER_LOGO))) {
-			for (int i = 0; i < nsyms; i++) {
-				if (syms[i] == XKB_KEY_k || syms[i] == XKB_KEY_K) {
-					spawn_palette();
-					handled = true;
-					break;
+		if (!server->locked) {
+			/* Ctrl+K command palette */
+			if (!handled && (mods & WLR_MODIFIER_CTRL) &&
+					!(mods & (WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT | WLR_MODIFIER_LOGO))) {
+				for (int i = 0; i < nsyms; i++) {
+					if (syms[i] == XKB_KEY_k || syms[i] == XKB_KEY_K) {
+						spawn_palette();
+						handled = true;
+						break;
+					}
 				}
 			}
-		}
 
-		if (!handled && (mods & WLR_MODIFIER_ALT)) {
-			for (int i = 0; i < nsyms; i++) {
-				if (handle_alt_keybinding(server, mods, syms[i], event->keycode)) {
-					handled = true;
-					break;
+			if (!handled && (mods & WLR_MODIFIER_ALT)) {
+				for (int i = 0; i < nsyms; i++) {
+					if (handle_alt_keybinding(server, mods, syms[i], event->keycode)) {
+						handled = true;
+						break;
+					}
 				}
 			}
 		}
@@ -1885,6 +2202,9 @@ static void server_new_keyboard(struct curve_server *server,
 
 	wlr_seat_set_keyboard(server->seat, wlr_keyboard);
 	wl_list_insert(&server->keyboards, &keyboard->link);
+	if (server->locked) {
+		focus_lock_surface_if_any(server);
+	}
 }
 
 static void server_new_input(struct wl_listener *listener, void *data) {
@@ -1926,10 +2246,11 @@ static void seat_request_set_selection(struct wl_listener *listener, void *data)
 	wlr_seat_set_selection(server->seat, event->source, event->serial);
 }
 
-/* ---------- Pointer Hit-Testing, Bar Clicks & Interactive Move/Resize ---------- */
+/* ---------- Pointer Hit-Testing, Multi-Monitor Bar Clicks & Move/Resize ---------- */
 
-static struct wlr_surface *layer_surface_at(struct wlr_scene_tree *tree,
+static struct wlr_surface *scene_tree_surface_at(struct wlr_scene_tree *tree,
 		double lx, double ly, double *sx, double *sy) {
+	if (!tree) return NULL;
 	struct wlr_scene_node *node = wlr_scene_node_at(&tree->node, lx, ly, sx, sy);
 	if (!node || node->type != WLR_SCENE_NODE_BUFFER) {
 		return NULL;
@@ -1939,11 +2260,27 @@ static struct wlr_surface *layer_surface_at(struct wlr_scene_tree *tree,
 	return ss ? ss->surface : NULL;
 }
 
+static struct curve_output *builtin_bar_at(struct curve_server *server,
+		double lx, double ly, int *out_bx, int *out_by) {
+	if (!server->output_layout) return NULL;
+	struct wlr_output *wo = wlr_output_layout_output_at(server->output_layout, lx, ly);
+	struct curve_output *co = find_curve_output(server, wo);
+	if (!co || !bar_is_visible_on(server, co)) return NULL;
+	struct wlr_box box = {0};
+	get_output_layout_box(server, wo, &box);
+	if (lx >= box.x && lx < box.x + box.width &&
+			ly >= box.y && ly < box.y + CURVE_BAR_HEIGHT) {
+		if (out_bx) *out_bx = (int)(lx - box.x);
+		if (out_by) *out_by = (int)(ly - box.y);
+		return co;
+	}
+	return NULL;
+}
+
 static struct curve_view *desktop_view_at(struct curve_server *server,
 		double lx, double ly, struct wlr_surface **surface,
-		double *sx, double *sy, bool *on_titlebar) {
+		double *sx, double *sy) {
 	*surface = NULL;
-	*on_titlebar = false;
 
 	struct wlr_scene_node *node = wlr_scene_node_at(
 		&server->layer_fullscreen->node, lx, ly, sx, sy);
@@ -1965,11 +2302,7 @@ static struct curve_view *desktop_view_at(struct curve_server *server,
 		tree = tree->node.parent;
 	}
 	if (!tree) return NULL;
-	struct curve_view *view = tree->node.data;
-	if (!*surface && node == &view->titlebar_node->node) {
-		*on_titlebar = true;
-	}
-	return view;
+	return tree->node.data;
 }
 
 static void reset_cursor_mode(struct curve_server *server) {
@@ -2000,9 +2333,8 @@ static void begin_interactive(struct curve_view *view,
 		if (geo.height <= 0) geo.height = view->height;
 
 		int bw = view_frame_border_w(view);
-		int tbh = view_titlebar_h(view);
 		int content_x = view->x + bw;
-		int content_y = view->y + bw + tbh;
+		int content_y = view->y + bw;
 		double bx = content_x + ((edges & WLR_EDGE_RIGHT) ? geo.width : 0);
 		double by = content_y + ((edges & WLR_EDGE_BOTTOM) ? geo.height : 0);
 		server->grab_x = server->cursor->x - bx;
@@ -2015,10 +2347,21 @@ static void begin_interactive(struct curve_view *view,
 static void process_cursor_move(struct curve_server *server) {
 	struct curve_view *view = server->grabbed_view;
 	if (!view) return;
-	int bar_h = active_bar_height(server);
+	struct wlr_output *co_wlr = wlr_output_layout_output_at(
+		server->output_layout, server->cursor->x, server->cursor->y);
+	if (co_wlr) {
+		view->output = co_wlr;
+		server->active_output = co_wlr;
+	}
+	struct wlr_output *vo = view_effective_output(view);
+	struct curve_output *co = find_curve_output(server, vo);
+	struct wlr_box obox = {0};
+	get_output_layout_box(server, vo, &obox);
+	int min_y = obox.y + active_bar_height_on(server, co);
+
 	int nx = (int)(server->cursor->x - server->grab_x);
 	int ny = (int)(server->cursor->y - server->grab_y);
-	if (ny < bar_h) ny = bar_h;
+	if (ny < min_y) ny = min_y;
 	view->x = nx;
 	view->y = ny;
 	wlr_scene_node_set_position(&view->frame_tree->node, nx, ny);
@@ -2030,9 +2373,12 @@ static void process_cursor_move(struct curve_server *server) {
 static void process_cursor_resize(struct curve_server *server) {
 	struct curve_view *view = server->grabbed_view;
 	if (!view) return;
-	int bar_h = active_bar_height(server);
+	struct wlr_output *vo = view_effective_output(view);
+	struct curve_output *co = find_curve_output(server, vo);
+	struct wlr_box obox = {0};
+	get_output_layout_box(server, vo, &obox);
+	int min_y = obox.y + active_bar_height_on(server, co);
 	int bw = view_frame_border_w(view);
-	int tbh = view_titlebar_h(view);
 
 	double bx = server->cursor->x - server->grab_x;
 	double by = server->cursor->y - server->grab_y;
@@ -2044,7 +2390,7 @@ static void process_cursor_resize(struct curve_server *server) {
 	if (server->resize_edges & WLR_EDGE_TOP) {
 		top = (int)by;
 		if (top > bottom - MIN_WIN_HEIGHT) top = bottom - MIN_WIN_HEIGHT;
-		if (top < bar_h + bw + tbh) top = bar_h + bw + tbh;
+		if (top < min_y + bw) top = min_y + bw;
 	} else if (server->resize_edges & WLR_EDGE_BOTTOM) {
 		bottom = (int)by;
 		if (bottom < top + MIN_WIN_HEIGHT) bottom = top + MIN_WIN_HEIGHT;
@@ -2058,23 +2404,37 @@ static void process_cursor_resize(struct curve_server *server) {
 	}
 
 	view->x = left - bw;
-	view->y = top - bw - tbh;
+	view->y = top - bw;
 	wlr_scene_node_set_position(&view->frame_tree->node, view->x, view->y);
 	view_configure_geometry(view, right - left, bottom - top);
 }
 
-static void clear_titlebar_hover(struct curve_server *server) {
-	if (server->hovered_title_view) {
-		struct curve_view *hv = server->hovered_title_view;
-		server->hovered_title_view = NULL;
-		if (hv->hover_btn != TITLE_BTN_NONE) {
-			hv->hover_btn = TITLE_BTN_NONE;
-			if (hv->mapped) view_update_decoration(hv);
+static void process_cursor_motion(struct curve_server *server, uint32_t time_msec) {
+	if (server->locked) {
+		double sx = 0, sy = 0;
+		struct wlr_surface *lsurf = scene_tree_surface_at(
+			server->layer_lock, server->cursor->x, server->cursor->y, &sx, &sy);
+		if (!lsurf) {
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+			wlr_seat_pointer_clear_focus(server->seat);
+			return;
+		}
+		bool same = (server->seat->pointer_state.focused_surface == lsurf);
+		wlr_seat_pointer_notify_enter(server->seat, lsurf, sx, sy);
+		if (same || time_msec > 0) {
+			wlr_seat_pointer_notify_motion(server->seat, time_msec, sx, sy);
+		}
+		return;
+	}
+
+	if (server->output_layout && time_msec > 0) {
+		struct wlr_output *hovered_out = wlr_output_layout_output_at(
+			server->output_layout, server->cursor->x, server->cursor->y);
+		if (hovered_out && hovered_out != server->active_output) {
+			server->active_output = hovered_out;
 		}
 	}
-}
 
-static void process_cursor_motion(struct curve_server *server, uint32_t time_msec) {
 	if (server->cursor_mode == CURVE_CURSOR_MOVE) {
 		process_cursor_move(server);
 		return;
@@ -2087,39 +2447,36 @@ static void process_cursor_motion(struct curve_server *server, uint32_t time_mse
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface = NULL;
 
-	surface = layer_surface_at(server->layer_overlay,
+	/* Layer-shell popups, overlay, top layer-shell, and XWayland override-redirect first */
+	surface = scene_tree_surface_at(server->layer_popups,
 		server->cursor->x, server->cursor->y, &sx, &sy);
 	if (!surface) {
-		surface = layer_surface_at(server->layer_top,
+		surface = scene_tree_surface_at(server->layer_overlay,
+			server->cursor->x, server->cursor->y, &sx, &sy);
+	}
+	if (!surface) {
+		surface = scene_tree_surface_at(server->layer_top,
 			server->cursor->x, server->cursor->y, &sx, &sy);
 	}
 	if (!surface && server->layer_xwayland_or) {
-		surface = layer_surface_at(server->layer_xwayland_or,
+		surface = scene_tree_surface_at(server->layer_xwayland_or,
 			server->cursor->x, server->cursor->y, &sx, &sy);
 	}
 
-	bool on_titlebar = false;
-	struct curve_view *view = NULL;
-	if (!surface) {
-		view = desktop_view_at(server, server->cursor->x, server->cursor->y,
-			&surface, &sx, &sy, &on_titlebar);
+	/* Built-in 38px top bar takes pointer over windows below it */
+	if (!surface && builtin_bar_at(server, server->cursor->x, server->cursor->y, NULL, NULL)) {
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		wlr_seat_pointer_clear_focus(server->seat);
+		return;
 	}
 
-	if (on_titlebar && view && view_titlebar_h(view) > 0) {
-		int bw = view_frame_border_w(view);
-		int lx = (int)server->cursor->x - (view->x + bw);
-		int ly = (int)server->cursor->y - (view->y + bw);
-		enum curve_title_btn btn = titlebar_hit_test(view->width, view_titlebar_h(view), lx, ly);
-		if (server->hovered_title_view && server->hovered_title_view != view) {
-			clear_titlebar_hover(server);
-		}
-		server->hovered_title_view = view;
-		if (view->hover_btn != btn) {
-			view->hover_btn = btn;
-			view_update_decoration(view);
-		}
-	} else {
-		clear_titlebar_hover(server);
+	if (!surface) {
+		(void)desktop_view_at(server, server->cursor->x, server->cursor->y,
+			&surface, &sx, &sy);
+	}
+	if (!surface) {
+		surface = scene_tree_surface_at(server->layer_bottom,
+			server->cursor->x, server->cursor->y, &sx, &sy);
 	}
 
 	if (!surface) {
@@ -2128,8 +2485,11 @@ static void process_cursor_motion(struct curve_server *server, uint32_t time_mse
 		return;
 	}
 
+	bool same = (server->seat->pointer_state.focused_surface == surface);
 	wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
-	wlr_seat_pointer_notify_motion(server->seat, time_msec, sx, sy);
+	if (same && time_msec > 0) {
+		wlr_seat_pointer_notify_motion(server->seat, time_msec, sx, sy);
+	}
 }
 
 static void server_cursor_motion(struct wl_listener *listener, void *data) {
@@ -2154,9 +2514,13 @@ static void server_cursor_motion_absolute(struct wl_listener *listener, void *da
 	process_cursor_motion(server, event->time_msec);
 }
 
-static void handle_bar_click(struct curve_server *server, int bx, int by) {
+static void handle_bar_click(struct curve_server *server,
+		struct curve_output *co, int bx, int by) {
+	server->active_output = co->wlr_output;
+	ipc_notify_subscribers(server);
+
 	int ws = 0;
-	enum curve_bar_hit hit = bar_hit_test(&server->bar_hits, bx, by, &ws);
+	enum curve_bar_hit hit = bar_hit_test(&co->bar_hits, bx, by, &ws);
 	switch (hit) {
 	case BAR_HIT_APP_MENU:
 		spawn_shell_view("--app-menu");
@@ -2203,6 +2567,12 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
 	}
 
+	if (server->locked) {
+		wlr_seat_pointer_notify_button(server->seat,
+			event->time_msec, event->button, event->state);
+		return;
+	}
+
 	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
 		reset_cursor_mode(server);
 		wlr_seat_pointer_notify_button(server->seat,
@@ -2210,74 +2580,85 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		return;
 	}
 
-	/* Check overlay, top layer-shell, and XWayland override-redirect surfaces first */
+	struct wlr_output *clicked_out = wlr_output_layout_output_at(
+		server->output_layout, server->cursor->x, server->cursor->y);
+	if (clicked_out) {
+		server->active_output = clicked_out;
+	}
+
+	/* Check popups, overlay, top layer-shell, and XWayland override-redirect surfaces first */
 	double sx = 0, sy = 0;
-	struct wlr_surface *ls = layer_surface_at(server->layer_overlay,
+	struct wlr_surface *ls = scene_tree_surface_at(server->layer_popups,
 		server->cursor->x, server->cursor->y, &sx, &sy);
 	if (!ls) {
-		ls = layer_surface_at(server->layer_top,
+		ls = scene_tree_surface_at(server->layer_overlay,
+			server->cursor->x, server->cursor->y, &sx, &sy);
+	}
+	if (!ls) {
+		ls = scene_tree_surface_at(server->layer_top,
 			server->cursor->x, server->cursor->y, &sx, &sy);
 	}
 	if (!ls && server->layer_xwayland_or) {
-		ls = layer_surface_at(server->layer_xwayland_or,
+		ls = scene_tree_surface_at(server->layer_xwayland_or,
 			server->cursor->x, server->cursor->y, &sx, &sy);
 	}
 	if (ls) {
+		struct wlr_layer_surface_v1 *wls = wlr_layer_surface_v1_try_from_wlr_surface(ls);
+		if (wls && wls->current.keyboard_interactive !=
+				ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE &&
+				server->focused_layer != wls) {
+			server->focused_layer = wls;
+			struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
+			if (kb) {
+				wlr_seat_keyboard_notify_enter(server->seat, ls,
+					kb->keycodes, kb->num_keycodes, &kb->modifiers);
+			}
+		}
 		wlr_seat_pointer_notify_button(server->seat,
 			event->time_msec, event->button, event->state);
 		return;
 	}
 
-	/* Built-in 38px Kerno top bar clicks */
-	if (bar_is_visible(server) &&
-			server->cursor->y >= 0 && server->cursor->y < CURVE_BAR_HEIGHT) {
+	/* Per-output 38px Kerno top bar clicks */
+	int bx = 0, by = 0;
+	struct curve_output *bar_co = builtin_bar_at(
+		server, server->cursor->x, server->cursor->y, &bx, &by);
+	if (bar_co) {
 		if (event->button == BTN_LEFT) {
-			handle_bar_click(server, (int)server->cursor->x, (int)server->cursor->y);
+			handle_bar_click(server, bar_co, bx, by);
 		}
 		return;
 	}
 
 	struct wlr_surface *surface = NULL;
-	bool on_titlebar = false;
 	struct curve_view *view = desktop_view_at(server,
-		server->cursor->x, server->cursor->y, &surface, &sx, &sy, &on_titlebar);
+		server->cursor->x, server->cursor->y, &surface, &sx, &sy);
 
 	if (view) {
 		focus_view(view);
 		struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
 		uint32_t mods = kb ? wlr_keyboard_get_modifiers(kb) : 0;
 
-		if (event->button == BTN_LEFT && on_titlebar && view_titlebar_h(view) > 0) {
-			int bw = view_frame_border_w(view);
-			int lx = (int)server->cursor->x - (view->x + bw);
-			int ly = (int)server->cursor->y - (view->y + bw);
-			enum curve_title_btn btn = titlebar_hit_test(view->width, view_titlebar_h(view), lx, ly);
-			if (btn == TITLE_BTN_CLOSE) {
-				view_close(view);
-				return;
-			}
-			if (btn == TITLE_BTN_MAXIMIZE) {
-				toggle_maximize(view);
-				return;
-			}
-			begin_interactive(view, CURVE_CURSOR_MOVE, 0);
-			return;
-		}
 		if (event->button == BTN_LEFT && (mods & WLR_MODIFIER_ALT)) {
 			begin_interactive(view, CURVE_CURSOR_MOVE, 0);
 			return;
 		}
 		if (event->button == BTN_RIGHT && (mods & WLR_MODIFIER_ALT)) {
 			int bw = view_frame_border_w(view);
-			int tbh = view_titlebar_h(view);
 			int cx = view->x + bw + view->width / 2;
-			int cy = view->y + bw + tbh + view->height / 2;
+			int cy = view->y + bw + view->height / 2;
 			uint32_t edges =
 				(server->cursor->x < cx ? WLR_EDGE_LEFT : WLR_EDGE_RIGHT) |
 				(server->cursor->y < cy ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM);
 			begin_interactive(view, CURVE_CURSOR_RESIZE, edges);
 			return;
 		}
+	} else if (server->focused_layer &&
+			server->focused_layer->current.keyboard_interactive ==
+			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
+		/* Clicking empty desktop wallpaper releases ON_DEMAND layer keyboard focus */
+		server->focused_layer = NULL;
+		focus_topmost_view(server);
 	}
 
 	wlr_seat_pointer_notify_button(server->seat,
@@ -2290,23 +2671,33 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
 	if (server->idle_notifier && server->seat) {
 		wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
 	}
+	if (server->locked) {
+		wlr_seat_pointer_notify_axis(server->seat, event->time_msec,
+			event->orientation, event->delta, event->delta_discrete,
+			event->source, event->relative_direction);
+		return;
+	}
 
-	/* Scroll wheel on top-bar workspace strip cycles workspaces 1..10 */
 	double sx = 0, sy = 0;
-	bool on_layer = (layer_surface_at(server->layer_overlay, server->cursor->x, server->cursor->y, &sx, &sy) != NULL ||
-		layer_surface_at(server->layer_top, server->cursor->x, server->cursor->y, &sx, &sy) != NULL);
-	if (!on_layer && bar_is_visible(server) &&
-			server->cursor->y >= 0 && server->cursor->y < CURVE_BAR_HEIGHT) {
-		int ws_dummy = 0;
-		enum curve_bar_hit hit = bar_hit_test(&server->bar_hits,
-			(int)server->cursor->x, (int)server->cursor->y, &ws_dummy);
-		if (hit == BAR_HIT_WS_DOT || hit == BAR_HIT_WS_STRIP) {
-			if (event->delta > 0) {
-				switch_workspace(server, (server->current_ws % CURVE_NUM_WORKSPACES) + 1);
-			} else if (event->delta < 0) {
-				switch_workspace(server, ((server->current_ws + CURVE_NUM_WORKSPACES - 2) % CURVE_NUM_WORKSPACES) + 1);
+	bool on_layer = (
+		scene_tree_surface_at(server->layer_popups, server->cursor->x, server->cursor->y, &sx, &sy) != NULL ||
+		scene_tree_surface_at(server->layer_overlay, server->cursor->x, server->cursor->y, &sx, &sy) != NULL ||
+		scene_tree_surface_at(server->layer_top, server->cursor->x, server->cursor->y, &sx, &sy) != NULL);
+	if (!on_layer) {
+		int bx = 0, by = 0;
+		struct curve_output *bar_co = builtin_bar_at(
+			server, server->cursor->x, server->cursor->y, &bx, &by);
+		if (bar_co) {
+			int ws_dummy = 0;
+			enum curve_bar_hit hit = bar_hit_test(&bar_co->bar_hits, bx, by, &ws_dummy);
+			if (hit == BAR_HIT_WS_DOT || hit == BAR_HIT_WS_STRIP) {
+				if (event->delta > 0) {
+					switch_workspace(server, (server->current_ws % CURVE_NUM_WORKSPACES) + 1);
+				} else if (event->delta < 0) {
+					switch_workspace(server, ((server->current_ws + CURVE_NUM_WORKSPACES - 2) % CURVE_NUM_WORKSPACES) + 1);
+				}
+				return;
 			}
-			return;
 		}
 	}
 
@@ -2325,26 +2716,27 @@ static void server_cursor_frame(struct wl_listener *listener, void *data) {
 
 static void view_place_initial(struct curve_view *view) {
 	struct curve_server *server = view->server;
-	int out_w, out_h;
-	get_primary_output_size(server, &out_w, &out_h);
-	int bar_h = active_bar_height(server);
+	struct wlr_output *vo = view_effective_output(view);
+	struct curve_output *co = find_curve_output(server, vo);
+	struct wlr_box obox = {0};
+	get_output_layout_box(server, vo, &obox);
+	int bar_h = active_bar_height_on(server, co);
 	int bw = view_frame_border_w(view);
-	int tbh = view_titlebar_h(view);
 
-	int win_w = out_w - 120;
-	int win_h = out_h - bar_h - tbh - 2 * bw - 80;
+	int win_w = obox.width - 120;
+	int win_h = obox.height - bar_h - 2 * bw - 80;
 	if (win_w > 920) win_w = 920;
 	if (win_h > 560) win_h = 560;
 	if (win_w < MIN_WIN_WIDTH) win_w = MIN_WIN_WIDTH;
 	if (win_h < MIN_WIN_HEIGHT) win_h = MIN_WIN_HEIGHT;
 
 	int step = (server->cascade_idx++ % 6) * 28;
-	int x = (out_w - (win_w + 2 * bw)) / 2 + step - 40;
-	int y = bar_h + 28 + step;
-	if (x < 16) x = 16;
-	if (y < bar_h + 8) y = bar_h + 8;
-	if (x + win_w + 2 * bw > out_w) x = 16;
-	if (y + win_h + tbh + 2 * bw > out_h) y = bar_h + 16;
+	int x = obox.x + (obox.width - (win_w + 2 * bw)) / 2 + step - 40;
+	int y = obox.y + bar_h + 28 + step;
+	if (x < obox.x + 16) x = obox.x + 16;
+	if (y < obox.y + bar_h + 8) y = obox.y + bar_h + 8;
+	if (x + win_w + 2 * bw > obox.x + obox.width) x = obox.x + 16;
+	if (y + win_h + 2 * bw > obox.y + obox.height) y = obox.y + bar_h + 16;
 
 	view->x = x;
 	view->y = y;
@@ -2359,9 +2751,10 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	struct curve_server *server = view->server;
 	view->mapped = true;
 	view->workspace = server->current_ws;
-	view_refresh_frameless(view);
+	if (!view->output || !find_curve_output(server, view->output)) {
+		view->output = get_active_output(server);
+	}
 	wl_list_insert(&server->views, &view->link);
-	/* Append to tile_order so existing master stays stable */
 	wl_list_insert(server->tile_order.prev, &view->tile_link);
 	wlr_scene_node_set_enabled(&view->frame_tree->node, true);
 	arrange_workspace(server);
@@ -2374,7 +2767,6 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	struct curve_server *server = view->server;
 
 	if (view == server->grabbed_view) reset_cursor_mode(server);
-	if (view == server->hovered_title_view) server->hovered_title_view = NULL;
 	if (view->mapped) {
 		view->mapped = false;
 		view->focused = false;
@@ -2391,7 +2783,6 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	struct curve_view *view = wl_container_of(listener, view, commit);
 
 	if (view->xdg_toplevel->base->initial_commit) {
-		view_refresh_frameless(view);
 		view_place_initial(view);
 		wlr_xdg_toplevel_set_tiled(view->xdg_toplevel,
 			WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
@@ -2416,36 +2807,24 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 static void xdg_toplevel_set_title(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_view *view = wl_container_of(listener, view, set_title);
-	if (view->mapped) {
-		view_update_decoration(view);
-		if (view->focused) {
-			update_status_bar(view->server);
-			ipc_notify_subscribers(view->server);
-		}
+	if (view->mapped && view->focused) {
+		update_status_bar(view->server);
+		ipc_notify_subscribers(view->server);
 	}
 }
 
 static void xdg_toplevel_set_app_id(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_view *view = wl_container_of(listener, view, set_app_id);
-	bool was_frameless = view->frameless;
-	view_refresh_frameless(view);
-	if (view->mapped) {
-		if (was_frameless != view->frameless) {
-			arrange_workspace(view->server);
-		} else {
-			view_update_decoration(view);
-			if (view->focused) update_status_bar(view->server);
-		}
+	if (view->mapped && view->focused) {
+		update_status_bar(view->server);
+		ipc_notify_subscribers(view->server);
 	}
 }
 
 static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_view *view = wl_container_of(listener, view, destroy);
-	if (view == view->server->hovered_title_view) {
-		view->server->hovered_title_view = NULL;
-	}
 	if (view->mapped) {
 		view->mapped = false;
 		wl_list_remove(&view->link);
@@ -2506,6 +2885,7 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 	struct curve_view *view = calloc(1, sizeof(*view));
 	if (!view) return;
 	view->server = server;
+	view->output = get_active_output(server);
 	view->id = ++server->next_view_id;
 	view->workspace = server->current_ws;
 	view->xdg_toplevel = xdg_toplevel;
@@ -2521,7 +2901,6 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 		view->border[i] = wlr_scene_rect_create(
 			view->frame_tree, BORDER_ACTIVE_W, BORDER_ACTIVE_W, bcol);
 	}
-	view->titlebar_node = wlr_scene_buffer_create(view->frame_tree, NULL);
 	view->xdg_tree = wlr_scene_xdg_surface_create(view->frame_tree, xdg_toplevel->base);
 	xdg_toplevel->base->data = view->xdg_tree;
 
@@ -2572,9 +2951,19 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 	popup->xdg_popup = xdg_popup;
 
 	struct wlr_scene_tree *parent_tree = server->layer_popups;
-	struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(xdg_popup->parent);
-	if (parent && parent->data) {
-		parent_tree = parent->data;
+	if (xdg_popup->parent) {
+		struct wlr_xdg_surface *xdg_parent =
+			wlr_xdg_surface_try_from_wlr_surface(xdg_popup->parent);
+		if (xdg_parent && xdg_parent->data) {
+			parent_tree = xdg_parent->data;
+		} else {
+			struct wlr_layer_surface_v1 *ls_parent =
+				wlr_layer_surface_v1_try_from_wlr_surface(xdg_popup->parent);
+			if (ls_parent && ls_parent->data) {
+				struct wlr_scene_layer_surface_v1 *sl = ls_parent->data;
+				if (sl->tree) parent_tree = sl->tree;
+			}
+		}
 	}
 	xdg_popup->base->data = wlr_scene_xdg_surface_create(parent_tree, xdg_popup->base);
 
@@ -2584,7 +2973,7 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 	wl_signal_add(&xdg_popup->events.destroy, &popup->destroy);
 }
 
-/* ---------- XDG Decoration (Server-Side) ---------- */
+/* ---------- XDG Decoration (Server-Side Frameless Border Negotiation) ---------- */
 
 static void deco_request_mode(struct wl_listener *listener, void *data) {
 	(void)data;
@@ -2640,16 +3029,19 @@ static struct wlr_scene_tree *scene_tree_for_layer(struct curve_server *server,
 
 static void arrange_layer_surfaces(struct curve_server *server, struct wlr_output *output) {
 	if (!output) return;
-	int w, h;
-	wlr_output_effective_resolution(output, &w, &h);
+	struct curve_output *co = find_curve_output(server, output);
+	if (!co) return;
 
-	/* Detect external top bar (exclusive_zone > 0 anchored to TOP) and external swaybg */
+	struct wlr_box full_area = {0};
+	get_output_layout_box(server, output, &full_area);
+	if (full_area.width <= 0 || full_area.height <= 0) return;
+
 	bool ext_top_bar = false;
 	bool ext_bg = false;
 	struct curve_layer_surface *ls;
 	wl_list_for_each(ls, &server->layer_surfaces, link) {
 		struct wlr_layer_surface_v1 *s = ls->layer_surface;
-		if (!s->surface || !s->surface->mapped) continue;
+		if (s->output != output || !s->surface || !s->surface->mapped) continue;
 		if (s->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND) {
 			ext_bg = true;
 		}
@@ -2659,17 +3051,26 @@ static void arrange_layer_surfaces(struct curve_server *server, struct wlr_outpu
 		}
 	}
 
-	bool bar_changed = (ext_top_bar != server->bar_hidden_by_layer);
-	bool bg_changed = (ext_bg != server->bg_hidden_by_layer);
-	server->bar_hidden_by_layer = ext_top_bar;
-	server->bg_hidden_by_layer = ext_bg;
+	bool bar_changed = (ext_top_bar != co->bar_hidden_by_layer);
+	bool bg_changed = (ext_bg != co->bg_hidden_by_layer);
+	co->bar_hidden_by_layer = ext_top_bar;
+	co->bg_hidden_by_layer = ext_bg;
 
-	int bar_h = active_bar_height(server);
-	struct wlr_box full_area = { 0, 0, w, h };
-	struct wlr_box usable_area = { 0, bar_h, w, h > bar_h ? h - bar_h : h };
+	int bar_h = active_bar_height_on(server, co);
+	struct wlr_box usable_area = {
+		full_area.x,
+		full_area.y + bar_h,
+		full_area.width,
+		full_area.height > bar_h ? full_area.height - bar_h : full_area.height
+	};
 
 	wl_list_for_each(ls, &server->layer_surfaces, link) {
 		if (ls->layer_surface->output == output && ls->scene_layer) {
+			struct wlr_scene_tree *want_parent = scene_tree_for_layer(
+				server, ls->layer_surface->current.layer);
+			if (ls->scene_layer->tree && ls->scene_layer->tree->node.parent != want_parent) {
+				wlr_scene_node_reparent(&ls->scene_layer->tree->node, want_parent);
+			}
 			wlr_scene_layer_surface_v1_configure(ls->scene_layer, &full_area, &usable_area);
 		}
 	}
@@ -2682,7 +3083,7 @@ static void layer_surface_map(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_layer_surface *ls = wl_container_of(listener, ls, map);
 	struct curve_server *server = ls->server;
-	if (ls->layer_surface->current.keyboard_interactive !=
+	if (!server->locked && ls->layer_surface->current.keyboard_interactive !=
 			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
 		server->focused_layer = ls->layer_surface;
 		struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
@@ -2692,6 +3093,7 @@ static void layer_surface_map(struct wl_listener *listener, void *data) {
 		}
 	}
 	arrange_layer_surfaces(server, ls->layer_surface->output);
+	process_cursor_motion(server, 0);
 }
 
 static void layer_surface_unmap(struct wl_listener *listener, void *data) {
@@ -2703,14 +3105,32 @@ static void layer_surface_unmap(struct wl_listener *listener, void *data) {
 		focus_topmost_view(server);
 	}
 	arrange_layer_surfaces(server, ls->layer_surface->output);
+	process_cursor_motion(server, 0);
 }
 
 static void layer_surface_commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_layer_surface *ls = wl_container_of(listener, ls, commit);
 	struct wlr_layer_surface_v1 *surf = ls->layer_surface;
+	struct curve_server *server = ls->server;
+
 	if (surf->initial_commit || surf->current.committed != 0) {
-		arrange_layer_surfaces(ls->server, surf->output);
+		arrange_layer_surfaces(server, surf->output);
+		if (!server->locked && surf->surface && surf->surface->mapped &&
+				(surf->current.committed & WLR_LAYER_SURFACE_V1_STATE_KEYBOARD_INTERACTIVITY)) {
+			if (surf->current.keyboard_interactive !=
+					ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
+				server->focused_layer = surf;
+				struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
+				if (kb) {
+					wlr_seat_keyboard_notify_enter(server->seat, surf->surface,
+						kb->keycodes, kb->num_keycodes, &kb->modifiers);
+				}
+			} else if (server->focused_layer == surf) {
+				server->focused_layer = NULL;
+				focus_topmost_view(server);
+			}
+		}
 	}
 }
 
@@ -2730,6 +3150,7 @@ static void layer_surface_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&ls->link);
 	free(ls);
 	arrange_layer_surfaces(server, out);
+	process_cursor_motion(server, 0);
 }
 
 static void server_new_layer_surface(struct wl_listener *listener, void *data) {
@@ -2737,7 +3158,7 @@ static void server_new_layer_surface(struct wl_listener *listener, void *data) {
 	struct wlr_layer_surface_v1 *layer_surface = data;
 
 	if (!layer_surface->output) {
-		layer_surface->output = primary_output(server);
+		layer_surface->output = get_active_output(server);
 		if (!layer_surface->output) {
 			wlr_layer_surface_v1_destroy(layer_surface);
 			return;
@@ -2766,6 +3187,125 @@ static void server_new_layer_surface(struct wl_listener *listener, void *data) {
 	wl_list_insert(&server->layer_surfaces, &ls->link);
 }
 
+/* ---------- ext-session-lock-v1 (swaylock support) ---------- */
+
+static void lock_surface_map(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct curve_lock_surface *cls = wl_container_of(listener, cls, map);
+	struct curve_server *server = cls->parent->server;
+	focus_lock_surface_if_any(server);
+	process_cursor_motion(server, 0);
+}
+
+static void lock_surface_destroy(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct curve_lock_surface *cls = wl_container_of(listener, cls, destroy);
+	struct curve_server *server = cls->parent->server;
+	wl_list_remove(&cls->map.link);
+	wl_list_remove(&cls->destroy.link);
+	wl_list_remove(&cls->link);
+	if (cls->tree) {
+		wlr_scene_node_destroy(&cls->tree->node);
+	}
+	free(cls);
+	if (server->locked) {
+		focus_lock_surface_if_any(server);
+	}
+}
+
+static void session_lock_new_surface(struct wl_listener *listener, void *data) {
+	struct curve_session_lock *csl = wl_container_of(listener, csl, new_surface);
+	struct wlr_session_lock_surface_v1 *lock_surface = data;
+	struct curve_server *server = csl->server;
+
+	struct curve_lock_surface *cls = calloc(1, sizeof(*cls));
+	if (!cls) return;
+	cls->parent = csl;
+	cls->lock_surface = lock_surface;
+
+	struct wlr_box box = {0};
+	get_output_layout_box(server, lock_surface->output, &box);
+	cls->tree = wlr_scene_subsurface_tree_create(server->layer_lock, lock_surface->surface);
+	if (cls->tree) {
+		wlr_scene_node_set_position(&cls->tree->node, box.x, box.y);
+		wlr_scene_node_raise_to_top(&cls->tree->node);
+	}
+	lock_surface->data = cls;
+
+	cls->map.notify = lock_surface_map;
+	wl_signal_add(&lock_surface->surface->events.map, &cls->map);
+	cls->destroy.notify = lock_surface_destroy;
+	wl_signal_add(&lock_surface->events.destroy, &cls->destroy);
+	wl_list_insert(&csl->surfaces, &cls->link);
+
+	uint32_t cw = box.width > 0 ? (uint32_t)box.width : 1024u;
+	uint32_t ch = box.height > 0 ? (uint32_t)box.height : 768u;
+	wlr_session_lock_surface_v1_configure(lock_surface, cw, ch);
+}
+
+static void session_lock_unlock(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct curve_session_lock *csl = wl_container_of(listener, csl, unlock);
+	struct curve_server *server = csl->server;
+	server->locked = false;
+	server->cur_lock = NULL;
+	update_lock_and_gamma_overlays(server);
+	focus_topmost_view(server);
+	process_cursor_motion(server, 0);
+}
+
+static void session_lock_destroy(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct curve_session_lock *csl = wl_container_of(listener, csl, destroy);
+	struct curve_server *server = csl->server;
+	wl_list_remove(&csl->new_surface.link);
+	wl_list_remove(&csl->unlock.link);
+	wl_list_remove(&csl->destroy.link);
+	if (server->cur_lock == csl) {
+		/* Client crashed without unlock: keep server->locked blackout until new locker unlocks */
+		server->cur_lock = NULL;
+		wlr_seat_keyboard_clear_focus(server->seat);
+		wlr_seat_pointer_clear_focus(server->seat);
+	}
+	free(csl);
+}
+
+static void server_new_session_lock(struct wl_listener *listener, void *data) {
+	struct curve_server *server = wl_container_of(listener, server, new_session_lock);
+	struct wlr_session_lock_v1 *lock = data;
+
+	if (server->cur_lock != NULL) {
+		wlr_session_lock_v1_destroy(lock);
+		return;
+	}
+
+	struct curve_session_lock *csl = calloc(1, sizeof(*csl));
+	if (!csl) {
+		wlr_session_lock_v1_destroy(lock);
+		return;
+	}
+	csl->server = server;
+	csl->lock = lock;
+	wl_list_init(&csl->surfaces);
+
+	server->cur_lock = csl;
+	server->locked = true;
+	server->focused_layer = NULL;
+	reset_cursor_mode(server);
+	wlr_seat_keyboard_clear_focus(server->seat);
+	wlr_seat_pointer_clear_focus(server->seat);
+	update_lock_and_gamma_overlays(server);
+
+	csl->new_surface.notify = session_lock_new_surface;
+	wl_signal_add(&lock->events.new_surface, &csl->new_surface);
+	csl->unlock.notify = session_lock_unlock;
+	wl_signal_add(&lock->events.unlock, &csl->unlock);
+	csl->destroy.notify = session_lock_destroy;
+	wl_signal_add(&lock->events.destroy, &csl->destroy);
+
+	wlr_session_lock_v1_send_locked(lock);
+}
+
 /* ---------- Optional Lazy XWayland Support ---------- */
 
 static void xwayland_view_map(struct wl_listener *listener, void *data) {
@@ -2773,21 +3313,24 @@ static void xwayland_view_map(struct wl_listener *listener, void *data) {
 	struct curve_view *view = wl_container_of(listener, view, map);
 	struct curve_server *server = view->server;
 	struct wlr_xwayland_surface *xsurface = view->xsurface;
-	view_refresh_frameless(view);
 
+	if (!view->output || !find_curve_output(server, view->output)) {
+		view->output = get_active_output(server);
+	}
 	if (!view->placed) {
 		view_place_initial(view);
-		int out_w, out_h;
-		get_primary_output_size(server, &out_w, &out_h);
-		int bar_h = active_bar_height(server);
+		struct wlr_output *vo = view_effective_output(view);
+		struct curve_output *co = find_curve_output(server, vo);
+		struct wlr_box obox = {0};
+		get_output_layout_box(server, vo, &obox);
+		int bar_h = active_bar_height_on(server, co);
 		int bw = view_frame_border_w(view);
-		int tbh = view_titlebar_h(view);
 		if (xsurface && xsurface->width >= MIN_WIN_WIDTH &&
 				xsurface->height >= MIN_WIN_HEIGHT) {
 			int w = xsurface->width;
 			int h = xsurface->height;
-			int max_w = out_w - 2 * bw;
-			int max_h = out_h - bar_h - tbh - 2 * bw;
+			int max_w = obox.width - 2 * bw;
+			int max_h = obox.height - bar_h - 2 * bw;
 			if (w > max_w) w = max_w;
 			if (h > max_h) h = max_h;
 			if (w < MIN_WIN_WIDTH) w = MIN_WIN_WIDTH;
@@ -2816,7 +3359,6 @@ static void xwayland_view_unmap(struct wl_listener *listener, void *data) {
 	struct curve_server *server = view->server;
 
 	if (view == server->grabbed_view) reset_cursor_mode(server);
-	if (view == server->hovered_title_view) server->hovered_title_view = NULL;
 	if (view->mapped) {
 		view->mapped = false;
 		view->focused = false;
@@ -2844,11 +3386,9 @@ static void xwayland_view_associate(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_view *view = wl_container_of(listener, view, associate);
 	if (view->associated || !view->xsurface || !view->xsurface->surface) return;
-	view_refresh_frameless(view);
 	int bw = view_frame_border_w(view);
-	int tbh = view_titlebar_h(view);
 	view->content_tree = wlr_scene_tree_create(view->frame_tree);
-	wlr_scene_node_set_position(&view->content_tree->node, bw, bw + tbh);
+	wlr_scene_node_set_position(&view->content_tree->node, bw, bw);
 	wlr_scene_surface_create(view->content_tree, view->xsurface->surface);
 
 	view->map.notify = xwayland_view_map;
@@ -2936,7 +3476,7 @@ static void xwayland_view_request_fullscreen(struct wl_listener *listener, void 
 static void xwayland_view_request_activate(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_view *view = wl_container_of(listener, view, request_activate);
-	if (view->mapped) {
+	if (view->mapped && !view->server->locked) {
 		if (view->minimized) view->minimized = false;
 		if (view->workspace != view->server->current_ws) {
 			switch_workspace(view->server, view->workspace);
@@ -2948,21 +3488,15 @@ static void xwayland_view_request_activate(struct wl_listener *listener, void *d
 static void xwayland_view_set_title(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_view *view = wl_container_of(listener, view, set_title);
-	if (view->mapped) {
-		view_update_decoration(view);
-		if (view->focused) {
-			update_status_bar(view->server);
-			ipc_notify_subscribers(view->server);
-		}
+	if (view->mapped && view->focused) {
+		update_status_bar(view->server);
+		ipc_notify_subscribers(view->server);
 	}
 }
 
 static void xwayland_view_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_view *view = wl_container_of(listener, view, destroy);
-	if (view == view->server->hovered_title_view) {
-		view->server->hovered_title_view = NULL;
-	}
 	if (view->associated) {
 		xwayland_view_dissociate(&view->dissociate, NULL);
 	} else if (view->mapped) {
@@ -2996,7 +3530,7 @@ static void xwayland_or_map(struct wl_listener *listener, void *data) {
 		wlr_scene_node_set_enabled(&or->scene_tree->node, true);
 		wlr_scene_node_raise_to_top(&or->scene_tree->node);
 	}
-	if (xsurface && xsurface->surface &&
+	if (!or->server->locked && xsurface && xsurface->surface &&
 			wlr_xwayland_or_surface_wants_focus(xsurface) &&
 			wlr_xwayland_icccm_input_model(xsurface) != WLR_ICCCM_INPUT_MODEL_NONE) {
 		wlr_xwayland_surface_activate(xsurface, true);
@@ -3126,6 +3660,7 @@ static void server_new_xwayland_surface(struct wl_listener *listener, void *data
 	struct curve_view *view = calloc(1, sizeof(*view));
 	if (!view) return;
 	view->server = server;
+	view->output = get_active_output(server);
 	view->id = ++server->next_view_id;
 	view->workspace = server->current_ws;
 	view->type = CURVE_VIEW_XWAYLAND;
@@ -3142,7 +3677,6 @@ static void server_new_xwayland_surface(struct wl_listener *listener, void *data
 		view->border[i] = wlr_scene_rect_create(
 			view->frame_tree, BORDER_ACTIVE_W, BORDER_ACTIVE_W, bcol);
 	}
-	view->titlebar_node = wlr_scene_buffer_create(view->frame_tree, NULL);
 
 	view->associate.notify = xwayland_view_associate;
 	wl_signal_add(&xsurface->events.associate, &view->associate);
@@ -3170,23 +3704,223 @@ static void server_new_xwayland_surface(struct wl_listener *listener, void *data
 	if (xsurface->surface) xwayland_view_associate(&view->associate, NULL);
 }
 
-/* ---------- Outputs ---------- */
+/* ---------- Outputs, Gamma LUT Brightness, and DRM Resume Wake-Outputs ---------- */
+
+static bool apply_output_gamma_state(struct curve_server *server,
+		struct curve_output *output, struct wlr_output_state *state) {
+	size_t sz = wlr_output_get_gamma_size(output->wlr_output);
+	if (sz == 0 || sz > 8192) {
+		return false;
+	}
+	int pct = server->brightness_pct;
+	if (pct < 5) pct = 5;
+	if (pct > 100) pct = 100;
+
+	struct wlr_gamma_control_v1 *ctrl = server->gamma_control_mgr
+		? wlr_gamma_control_manager_v1_get_control(server->gamma_control_mgr, output->wlr_output)
+		: NULL;
+
+	if (!ctrl && pct == 100) {
+		return wlr_output_state_set_gamma_lut(state, 0, NULL, NULL, NULL);
+	}
+
+	uint16_t *r = malloc(sz * 3 * sizeof(uint16_t));
+	if (!r) return false;
+	uint16_t *g = r + sz;
+	uint16_t *b = g + sz;
+
+	if (ctrl && ctrl->table && ctrl->ramp_size == sz) {
+		const uint16_t *cr = ctrl->table;
+		const uint16_t *cg = ctrl->table + sz;
+		const uint16_t *cb = ctrl->table + 2 * sz;
+		for (size_t i = 0; i < sz; i++) {
+			r[i] = (uint16_t)(((uint32_t)cr[i] * (uint32_t)pct + 50u) / 100u);
+			g[i] = (uint16_t)(((uint32_t)cg[i] * (uint32_t)pct + 50u) / 100u);
+			b[i] = (uint16_t)(((uint32_t)cb[i] * (uint32_t)pct + 50u) / 100u);
+		}
+	} else {
+		uint32_t denom = (sz > 1) ? (uint32_t)(sz - 1) : 1u;
+		for (size_t i = 0; i < sz; i++) {
+			uint32_t base = ((uint32_t)i * 65535u) / denom;
+			uint16_t val = (uint16_t)((base * (uint32_t)pct + 50u) / 100u);
+			r[i] = val;
+			g[i] = val;
+			b[i] = val;
+		}
+	}
+
+	bool ok = wlr_output_state_set_gamma_lut(state, sz, r, g, b);
+	free(r);
+	return ok;
+}
+
+static void handle_gamma_control_set_gamma(struct wl_listener *listener, void *data) {
+	struct curve_server *server = wl_container_of(listener, server, gamma_control_set_gamma);
+	const struct wlr_gamma_control_manager_v1_set_gamma_event *event = data;
+	struct curve_output *co = find_curve_output(server, event ? event->output : NULL);
+	if (co) {
+		co->gamma_dirty = true;
+		wlr_output_schedule_frame(co->wlr_output);
+	}
+}
 
 static void update_desktop_layout(struct curve_server *server) {
 	update_wallpaper(server);
+	update_lock_and_gamma_overlays(server);
 	arrange_workspace(server);
-	struct wlr_output *out = primary_output(server);
-	if (out) arrange_layer_surfaces(server, out);
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (out->wlr_output && out->wlr_output->enabled) {
+			arrange_layer_surfaces(server, out->wlr_output);
+		}
+	}
+}
+
+static void damage_entire_output(struct curve_output *output) {
+	struct curve_server *server = output->server;
+	struct wlr_box box = {0};
+	get_output_layout_box(server, output->wlr_output, &box);
+	if (box.width <= 0 || box.height <= 0) return;
+
+	/* Toggle a 0%-alpha scene rect covering the output so wlr_scene marks full damage */
+	float zero_col[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	if (!output->wake_flash_rect) {
+		output->wake_flash_rect = wlr_scene_rect_create(
+			server->layer_gamma, box.width, box.height, zero_col);
+	} else {
+		wlr_scene_rect_set_size(output->wake_flash_rect, box.width, box.height);
+	}
+	wlr_scene_node_set_position(&output->wake_flash_rect->node, box.x, box.y);
+	bool cur = output->wake_flash_rect->node.enabled;
+	wlr_scene_node_set_enabled(&output->wake_flash_rect->node, !cur);
+	wlr_scene_node_set_enabled(&output->wake_flash_rect->node, false);
+}
+
+static void wake_all_outputs(struct curve_server *server, bool schedule_retries) {
+	struct curve_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		struct wlr_output *wo = out->wlr_output;
+		if (!wo) continue;
+
+		out->gamma_dirty = true;
+		out->force_full_damage = true;
+		damage_entire_output(out);
+
+		struct wlr_output_state state;
+		wlr_output_state_init(&state);
+		state.allow_reconfiguration = true;
+		wlr_output_state_set_enabled(&state, true);
+
+		struct wlr_output_mode *mode = wo->current_mode
+			? wo->current_mode : wlr_output_preferred_mode(wo);
+		if (mode) {
+			wlr_output_state_set_mode(&state, mode);
+		} else if (wo->width > 0 && wo->height > 0) {
+			wlr_output_state_set_custom_mode(&state, wo->width, wo->height, wo->refresh);
+		}
+		apply_output_gamma_state(server, out, &state);
+
+		struct wlr_scene_output *scene_output =
+			wlr_scene_get_scene_output(server->scene, wo);
+		bool committed = false;
+		if (scene_output && wlr_scene_output_build_state(scene_output, &state, NULL)) {
+			pixman_region32_t full_dmg;
+			pixman_region32_init_rect(&full_dmg, 0, 0,
+				wo->width > 0 ? (unsigned int)wo->width : 1920u,
+				wo->height > 0 ? (unsigned int)wo->height : 1080u);
+			wlr_output_state_set_damage(&state, &full_dmg);
+			pixman_region32_fini(&full_dmg);
+			committed = wlr_output_commit_state(wo, &state);
+			if (committed) {
+				out->gamma_dirty = false;
+				out->force_full_damage = false;
+			}
+		}
+		wlr_output_state_finish(&state);
+
+		if (!committed) {
+			struct wlr_output_state dpms_st;
+			wlr_output_state_init(&dpms_st);
+			dpms_st.allow_reconfiguration = true;
+			wlr_output_state_set_enabled(&dpms_st, true);
+			if (mode) wlr_output_state_set_mode(&dpms_st, mode);
+			(void)wlr_output_commit_state(wo, &dpms_st);
+			wlr_output_state_finish(&dpms_st);
+		}
+		wlr_output_schedule_frame(wo);
+	}
+
+	update_wallpaper(server);
+	update_status_bar(server);
+	update_output_manager_config(server);
+
+	if (schedule_retries && server->wake_timer) {
+		server->wake_pass = 0;
+		wl_event_source_timer_update(server->wake_timer, 150);
+	}
+}
+
+static int wake_timer_callback(void *data) {
+	struct curve_server *server = data;
+	server->wake_pass++;
+	wake_all_outputs(server, false);
+	if (server->wake_pass < 2) {
+		wl_event_source_timer_update(server->wake_timer, 350);
+	}
+	return 0;
+}
+
+static void handle_session_active(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct curve_server *server = wl_container_of(listener, server, session_active);
+	if (server->session && server->session->active) {
+		wlr_log(WLR_INFO, "DRM session active: forcing CRTC modeset, DPMS ON, gamma LUT, and full scene damage");
+		wake_all_outputs(server, true);
+	}
 }
 
 static void output_frame(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_output *output = wl_container_of(listener, output, frame);
+	struct curve_server *server = output->server;
 	struct wlr_scene_output *scene_output = wlr_scene_get_scene_output(
-		output->server->scene, output->wlr_output);
+		server->scene, output->wlr_output);
 	if (!scene_output) return;
+
+	if (output->gamma_dirty || output->force_full_damage) {
+		if (output->force_full_damage) {
+			damage_entire_output(output);
+		}
+		struct wlr_output_state state;
+		wlr_output_state_init(&state);
+		if (wlr_scene_output_build_state(scene_output, &state, NULL)) {
+			if (output->gamma_dirty) {
+				apply_output_gamma_state(server, output, &state);
+			}
+			if (output->force_full_damage && output->wlr_output->width > 0 &&
+					output->wlr_output->height > 0) {
+				pixman_region32_t full_dmg;
+				pixman_region32_init_rect(&full_dmg, 0, 0,
+					(unsigned int)output->wlr_output->width,
+					(unsigned int)output->wlr_output->height);
+				wlr_output_state_set_damage(&state, &full_dmg);
+				pixman_region32_fini(&full_dmg);
+			}
+			if (wlr_output_commit_state(output->wlr_output, &state)) {
+				output->gamma_dirty = false;
+				output->force_full_damage = false;
+				wlr_output_state_finish(&state);
+				goto send_done;
+			}
+		}
+		wlr_output_state_finish(&state);
+		output->gamma_dirty = false;
+		output->force_full_damage = false;
+	}
+
 	wlr_scene_output_commit(scene_output, NULL);
 
+send_done:;
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(scene_output, &now);
@@ -3196,6 +3930,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 	struct curve_output *output = wl_container_of(listener, output, request_state);
 	const struct wlr_output_event_request_state *event = data;
 	wlr_output_commit_state(output->wlr_output, event->state);
+	output->gamma_dirty = true;
 	update_desktop_layout(output->server);
 	update_output_manager_config(output->server);
 }
@@ -3261,13 +3996,24 @@ static void handle_output_power_set_mode(struct wl_listener *listener, void *dat
 	struct curve_server *server = wl_container_of(listener, server, output_power_set_mode);
 	struct wlr_output_power_v1_set_mode_event *event = data;
 	if (!event || !event->output) return;
+	bool turn_on = (event->mode == ZWLR_OUTPUT_POWER_V1_MODE_ON);
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
-	wlr_output_state_set_enabled(&state, event->mode == ZWLR_OUTPUT_POWER_V1_MODE_ON);
+	wlr_output_state_set_enabled(&state, turn_on);
+	if (turn_on) {
+		struct curve_output *co = find_curve_output(server, event->output);
+		if (co) {
+			co->gamma_dirty = true;
+			co->force_full_damage = true;
+		}
+	}
 	if (!wlr_output_commit_state(event->output, &state)) {
 		wlr_log(WLR_ERROR, "output power commit failed for %s", event->output->name);
 	}
 	wlr_output_state_finish(&state);
+	if (turn_on) {
+		wlr_output_schedule_frame(event->output);
+	}
 	update_output_manager_config(server);
 }
 
@@ -3275,11 +4021,36 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_output *output = wl_container_of(listener, output, destroy);
 	struct curve_server *server = output->server;
+	struct wlr_output *dead = output->wlr_output;
+
+	if (!server->shutting_down) {
+		if (output->bg_rect) wlr_scene_node_destroy(&output->bg_rect->node);
+		if (output->bg_wallpaper) wlr_scene_node_destroy(&output->bg_wallpaper->node);
+		if (output->bar_node) wlr_scene_node_destroy(&output->bar_node->node);
+		if (output->lock_bg_rect) wlr_scene_node_destroy(&output->lock_bg_rect->node);
+		if (output->gamma_dim_rect) wlr_scene_node_destroy(&output->gamma_dim_rect->node);
+		if (output->wake_flash_rect) wlr_scene_node_destroy(&output->wake_flash_rect->node);
+	}
+
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->request_state.link);
 	wl_list_remove(&output->destroy.link);
 	wl_list_remove(&output->link);
 	free(output);
+
+	if (server->shutting_down) {
+		return;
+	}
+	if (server->active_output == dead) {
+		server->active_output = primary_output(server);
+	}
+	struct curve_view *v;
+	wl_list_for_each(v, &server->views, link) {
+		if (v->output == dead) {
+			v->output = server->active_output;
+		}
+	}
+	update_desktop_layout(server);
 	update_output_manager_config(server);
 }
 
@@ -3311,6 +4082,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	if (!output) return;
 	output->wlr_output = wlr_output;
 	output->server = server;
+	output->gamma_dirty = true;
 
 	output->frame.notify = output_frame;
 	wl_signal_add(&wlr_output->events.frame, &output->frame);
@@ -3320,7 +4092,10 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	wl_signal_add(&wlr_output->events.destroy, &output->destroy);
 
 	bool first_output = wl_list_empty(&server->outputs);
-	wl_list_insert(&server->outputs, &output->link);
+	wl_list_insert(server->outputs.prev, &output->link);
+	if (first_output || !server->active_output) {
+		server->active_output = wlr_output;
+	}
 
 	struct wlr_output_layout_output *l_output =
 		wlr_output_layout_add_auto(server->output_layout, wlr_output);
@@ -3332,9 +4107,10 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	update_output_manager_config(server);
 
 	if (first_output) {
-		int w, h;
-		wlr_output_effective_resolution(wlr_output, &w, &h);
-		wlr_cursor_warp_closest(server->cursor, NULL, w / 2.0, h / 2.0);
+		struct wlr_box box = {0};
+		get_output_layout_box(server, wlr_output, &box);
+		wlr_cursor_warp_closest(server->cursor, NULL,
+			box.x + box.width / 2.0, box.y + box.height / 2.0);
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 	}
 }
@@ -3475,11 +4251,13 @@ int main(int argc, char *argv[]) {
 	server.ws_scroll = 1;
 	server.layout_mode = CURVE_LAYOUT_MASTER_STACK;
 	server.master_ratio = CURVE_MASTER_DEFAULT;
-	server.scrim_pct = 28;
-	server.theme = CURVE_THEME_DARK;
+	server.scrim_pct = 0;
+	server.brightness_pct = 100;
+	server.theme = ui_load_initial_theme();
 	server.no_bar = no_bar;
 	server.ipc_fd = -1;
 	server.yserver_fd = -1;
+	ui_resolve_initial_wallpaper(server.wallpaper_path, sizeof(server.wallpaper_path));
 
 	ui_fonts_init(&server.fonts);
 	sys_telemetry_init(&server.telemetry);
@@ -3496,6 +4274,10 @@ int main(int argc, char *argv[]) {
 		wlr_log(WLR_ERROR, "failed to create wlr_backend");
 		wl_display_destroy(server.wl_display);
 		return 1;
+	}
+	if (server.session) {
+		server.session_active.notify = handle_session_active;
+		wl_signal_add(&server.session->events.active, &server.session_active);
 	}
 
 	server.renderer = wlr_renderer_autocreate(server.backend);
@@ -3540,6 +4322,12 @@ int main(int argc, char *argv[]) {
 		wl_signal_add(&server.output_power_mgr->events.set_mode,
 			&server.output_power_set_mode);
 	}
+	server.gamma_control_mgr = wlr_gamma_control_manager_v1_create(server.wl_display);
+	if (server.gamma_control_mgr) {
+		server.gamma_control_set_gamma.notify = handle_gamma_control_set_gamma;
+		wl_signal_add(&server.gamma_control_mgr->events.set_gamma,
+			&server.gamma_control_set_gamma);
+	}
 	wl_list_init(&server.outputs);
 	server.new_output.notify = server_new_output;
 	wl_signal_add(&server.backend->events.new_output, &server.new_output);
@@ -3558,13 +4346,10 @@ int main(int argc, char *argv[]) {
 	server.layer_top         = wlr_scene_tree_create(&server.scene->tree);
 	server.layer_overlay     = wlr_scene_tree_create(&server.scene->tree);
 	server.layer_popups      = wlr_scene_tree_create(&server.scene->tree);
+	server.layer_lock        = wlr_scene_tree_create(&server.scene->tree);
+	server.layer_gamma       = wlr_scene_tree_create(&server.scene->tree);
 
-	float bgf[4];
-	curve_argb_to_float4(curve_palette_get(server.theme)->bg_backdrop, bgf);
-	server.bg_rect = wlr_scene_rect_create(server.layer_bg, 1024, 768, bgf);
-	wlr_scene_node_set_position(&server.bg_rect->node, 0, 0);
-
-	/* XDG shell + server-side decorations + layer shell */
+	/* XDG shell + server-side decorations + layer shell + ext-session-lock-v1 */
 	wl_list_init(&server.views);
 	wl_list_init(&server.tile_order);
 	server.xdg_shell = wlr_xdg_shell_create(server.wl_display, 3);
@@ -3582,6 +4367,13 @@ int main(int argc, char *argv[]) {
 	server.layer_shell = wlr_layer_shell_v1_create(server.wl_display, 4);
 	server.new_layer_surface.notify = server_new_layer_surface;
 	wl_signal_add(&server.layer_shell->events.new_surface, &server.new_layer_surface);
+
+	server.session_lock_mgr = wlr_session_lock_manager_v1_create(server.wl_display);
+	if (server.session_lock_mgr) {
+		server.new_session_lock.notify = server_new_session_lock;
+		wl_signal_add(&server.session_lock_mgr->events.new_lock,
+			&server.new_session_lock);
+	}
 
 	/* Cursor & seat */
 	server.cursor = wlr_cursor_create();
@@ -3610,7 +4402,7 @@ int main(int argc, char *argv[]) {
 	server.request_set_selection.notify = seat_request_set_selection;
 	wl_signal_add(&server.seat->events.request_set_selection, &server.request_set_selection);
 
-	/* Periodic 2s telemetry/clock timer, async drain timer, IPC server, and POSIX signals */
+	/* Timers, IPC server, and POSIX signals */
 	server.telemetry_timer = wl_event_loop_add_timer(
 		server.event_loop, telemetry_timer_callback, &server);
 	wl_event_source_timer_update(server.telemetry_timer, TELEMETRY_TIMER_MS);
@@ -3619,6 +4411,8 @@ int main(int argc, char *argv[]) {
 	if (server.telemetry.helper_fd >= 0) {
 		wl_event_source_timer_update(server.async_timer, ASYNC_DRAIN_MS);
 	}
+	server.wake_timer = wl_event_loop_add_timer(
+		server.event_loop, wake_timer_callback, &server);
 	server.sigint_src = wl_event_loop_add_signal(
 		server.event_loop, SIGINT, handle_term_signal, &server);
 	server.sigterm_src = wl_event_loop_add_signal(
@@ -3681,9 +4475,10 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-	wlr_log(WLR_INFO, "curvewm 0.2.0 running on WAYLAND_DISPLAY=%s (ipc=%s)",
+	wlr_log(WLR_INFO, "curvewm 0.2.1 running on WAYLAND_DISPLAY=%s (ipc=%s)",
 		socket, server.ipc_sock_path);
 	wl_display_run(server.wl_display);
+	server.shutting_down = true;
 
 	ipc_server_fini(&server);
 	if (server.xwayland) {
@@ -3703,17 +4498,41 @@ int main(int argc, char *argv[]) {
 	wl_display_destroy_clients(server.wl_display);
 	if (server.telemetry_timer) wl_event_source_remove(server.telemetry_timer);
 	if (server.async_timer) wl_event_source_remove(server.async_timer);
+	if (server.wake_timer) wl_event_source_remove(server.wake_timer);
 	if (server.sigint_src) wl_event_source_remove(server.sigint_src);
 	if (server.sigterm_src) wl_event_source_remove(server.sigterm_src);
-	wlr_scene_node_destroy(&server.scene->tree.node);
+	if (server.session) wl_list_remove(&server.session_active.link);
+	if (server.gamma_control_mgr) wl_list_remove(&server.gamma_control_set_gamma.link);
+	if (server.session_lock_mgr) wl_list_remove(&server.new_session_lock.link);
+	if (server.output_power_mgr) wl_list_remove(&server.output_power_set_mode.link);
+	if (server.output_mgr) {
+		wl_list_remove(&server.output_mgr_apply.link);
+		wl_list_remove(&server.output_mgr_test.link);
+	}
+	wl_list_remove(&server.new_xdg_toplevel.link);
+	wl_list_remove(&server.new_xdg_popup.link);
+	wl_list_remove(&server.new_xdg_decoration.link);
+	wl_list_remove(&server.new_layer_surface.link);
+	wl_list_remove(&server.request_cursor.link);
+	wl_list_remove(&server.request_set_selection.link);
+	wl_list_remove(&server.cursor_motion.link);
+	wl_list_remove(&server.cursor_motion_absolute.link);
+	wl_list_remove(&server.cursor_button.link);
+	wl_list_remove(&server.cursor_axis.link);
+	wl_list_remove(&server.cursor_frame.link);
+	wl_list_remove(&server.new_input.link);
+	wl_list_remove(&server.new_output.link);
+
 	wlr_xcursor_manager_destroy(server.cursor_mgr);
 	wlr_cursor_destroy(server.cursor);
+	wlr_scene_node_destroy(&server.scene->tree.node);
+	wlr_backend_destroy(server.backend);
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
-	wlr_backend_destroy(server.backend);
 	wl_display_destroy(server.wl_display);
 
 	sys_telemetry_fini(&server.telemetry);
+	ui_wallpaper_cache_free();
 	ui_fonts_fini(&server.fonts);
 	return 0;
 }

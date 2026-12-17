@@ -9,11 +9,32 @@
 
 #include "ui_draw.h"
 
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <png.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#endif
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_PNG
+#include "stb_image.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 static const struct curve_palette PALETTE_DARK = {
 	.bg_backdrop      = 0xff100d0fu,
@@ -524,7 +545,233 @@ void ui_fonts_fini(struct curve_fonts *fonts) {
 	fcft_fini();
 }
 
-/* ---------- Wallpaper PNG loader + cover scaler + scrim ---------- */
+/* ---------- Multi-format picture wallpaper loader + cover scaler + scrim ---------- */
+
+static struct {
+	char path[1024];
+	time_t mtime;
+	off_t fsize;
+	int w;
+	int h;
+	unsigned char *rgba;
+} g_wp_cache;
+
+void ui_wallpaper_cache_free(void) {
+	free(g_wp_cache.rgba);
+	memset(&g_wp_cache, 0, sizeof(g_wp_cache));
+}
+
+bool ui_is_supported_wallpaper_ext(const char *path) {
+	if (!path) return false;
+	const char *dot = strrchr(path, '.');
+	if (!dot || !dot[1]) return false;
+	return strcasecmp(dot, ".jpg") == 0 ||
+		strcasecmp(dot, ".jpeg") == 0 ||
+		strcasecmp(dot, ".png") == 0 ||
+		strcasecmp(dot, ".bmp") == 0 ||
+		strcasecmp(dot, ".tga") == 0 ||
+		strcasecmp(dot, ".webp") == 0;
+}
+
+bool ui_expand_wallpaper_path(const char *raw_path, char *out_path, size_t cap) {
+	if (!raw_path || !out_path || cap == 0) return false;
+	while (*raw_path && isspace((unsigned char)*raw_path)) raw_path++;
+	size_t len = strlen(raw_path);
+	while (len > 0 && isspace((unsigned char)raw_path[len - 1])) len--;
+	if (len == 0) return false;
+
+	char tmp[1024];
+	if (raw_path[0] == '~' && (len == 1 || raw_path[1] == '/')) {
+		const char *home = getenv("HOME");
+		if (!home || !*home) return false;
+		snprintf(tmp, sizeof(tmp), "%s%.*s", home, (int)(len - 1), raw_path + 1);
+	} else {
+		if (len >= sizeof(tmp)) return false;
+		memcpy(tmp, raw_path, len);
+		tmp[len] = '\0';
+	}
+
+	struct stat st;
+	if (stat(tmp, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+		return false;
+	}
+	char *rp = realpath(tmp, NULL);
+	if (rp) {
+		/* Keep /usr/share/backgrounds/curve/default.jpg symlink name if explicitly requested */
+		if (strcmp(tmp, CURVE_WALLPAPER_DEFAULT) == 0) {
+			snprintf(out_path, cap, "%s", tmp);
+		} else {
+			snprintf(out_path, cap, "%s", rp);
+		}
+		free(rp);
+	} else {
+		snprintf(out_path, cap, "%s", tmp);
+	}
+	return true;
+}
+
+static bool scan_wallpaper_dir_recursive(const char *dir_path, int depth,
+		char *out_path, size_t cap) {
+	if (depth > 8 || !dir_path || !*dir_path) return false;
+	struct dirent **namelist = NULL;
+	int n = scandir(dir_path, &namelist, NULL, alphasort);
+	if (n < 0) return false;
+
+	bool found = false;
+	/* Pass 1: check regular image files in alphabetical order */
+	for (int i = 0; i < n && !found; i++) {
+		const char *name = namelist[i]->d_name;
+		if (name[0] == '.') continue;
+		if (!ui_is_supported_wallpaper_ext(name)) continue;
+		char full[1024];
+		snprintf(full, sizeof(full), "%s/%s", dir_path, name);
+		struct stat st;
+		if (stat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+			snprintf(out_path, cap, "%s", full);
+			found = true;
+		}
+	}
+	/* Pass 2: recurse into subdirectories in alphabetical order */
+	for (int i = 0; i < n && !found; i++) {
+		const char *name = namelist[i]->d_name;
+		if (name[0] == '.') continue;
+		char full[1024];
+		snprintf(full, sizeof(full), "%s/%s", dir_path, name);
+		struct stat st;
+		if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+			if (scan_wallpaper_dir_recursive(full, depth + 1, out_path, cap)) {
+				found = true;
+			}
+		}
+	}
+	for (int i = 0; i < n; i++) free(namelist[i]);
+	free(namelist);
+	return found;
+}
+
+bool ui_resolve_initial_wallpaper(char *out_path, size_t cap) {
+	if (!out_path || cap == 0) return false;
+	out_path[0] = '\0';
+
+	/* 1. Explicit CURVEWM_WALLPAPER environment override */
+	const char *env_wp = getenv("CURVEWM_WALLPAPER");
+	if (env_wp && *env_wp && ui_expand_wallpaper_path(env_wp, out_path, cap)) {
+		return true;
+	}
+
+	const char *home = getenv("HOME");
+	if (home && *home) {
+		/* 2. Persisted ~/.config/curve/wallpaper */
+		char cfg_path[1024];
+		const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
+		if (xdg_cfg && *xdg_cfg) {
+			snprintf(cfg_path, sizeof(cfg_path), "%s/curve/wallpaper", xdg_cfg);
+		} else {
+			snprintf(cfg_path, sizeof(cfg_path), "%s/.config/curve/wallpaper", home);
+		}
+		FILE *fp = fopen(cfg_path, "r");
+		if (fp) {
+			char line[1024];
+			if (fgets(line, sizeof(line), fp)) {
+				fclose(fp);
+				if (ui_expand_wallpaper_path(line, out_path, cap)) {
+					return true;
+				}
+			} else {
+				fclose(fp);
+			}
+		}
+
+		/* 3. Recursive scan of ~/Pictures/Wallpaper then ~/Pictures/Wallpapers */
+		char pic_dir[1024];
+		snprintf(pic_dir, sizeof(pic_dir), "%s/Pictures/Wallpaper", home);
+		if (scan_wallpaper_dir_recursive(pic_dir, 0, out_path, cap)) {
+			return true;
+		}
+		snprintf(pic_dir, sizeof(pic_dir), "%s/Pictures/Wallpapers", home);
+		if (scan_wallpaper_dir_recursive(pic_dir, 0, out_path, cap)) {
+			return true;
+		}
+	}
+
+	/* 4. System default picture wallpaper */
+	static const char *const sys_fallbacks[] = {
+		CURVE_WALLPAPER_DEFAULT,
+		"/usr/share/backgrounds/curve/twilight-ridge.jpg",
+		"assets/twilight-ridge.jpg",
+		NULL
+	};
+	for (int i = 0; sys_fallbacks[i]; i++) {
+		if (ui_expand_wallpaper_path(sys_fallbacks[i], out_path, cap)) {
+			return true;
+		}
+	}
+	snprintf(out_path, cap, "%s", CURVE_WALLPAPER_DEFAULT);
+	return false;
+}
+
+bool ui_save_wallpaper_config(const char *path) {
+	if (!path || !*path) return false;
+	const char *home = getenv("HOME");
+	const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
+	char base_dir[1024], curve_dir[1024], cfg_file[1024], tmp_file[1024];
+
+	if (xdg_cfg && *xdg_cfg) {
+		snprintf(base_dir, sizeof(base_dir), "%s", xdg_cfg);
+	} else if (home && *home) {
+		snprintf(base_dir, sizeof(base_dir), "%s/.config", home);
+	} else {
+		return false;
+	}
+	mkdir(base_dir, 0755);
+	snprintf(curve_dir, sizeof(curve_dir), "%s/curve", base_dir);
+	mkdir(curve_dir, 0755);
+
+	snprintf(cfg_file, sizeof(cfg_file), "%s/wallpaper", curve_dir);
+	snprintf(tmp_file, sizeof(tmp_file), "%s/.wallpaper.tmp.%ld", curve_dir, (long)getpid());
+	FILE *fp = fopen(tmp_file, "w");
+	if (!fp) return false;
+	fprintf(fp, "%s\n", path);
+	if (fclose(fp) != 0) {
+		unlink(tmp_file);
+		return false;
+	}
+	if (rename(tmp_file, cfg_file) != 0) {
+		unlink(tmp_file);
+		return false;
+	}
+	return true;
+}
+
+enum curve_theme_id ui_load_initial_theme(void) {
+	const char *home = getenv("HOME");
+	const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
+	char cfg_path[1024];
+	if (xdg_cfg && *xdg_cfg) {
+		snprintf(cfg_path, sizeof(cfg_path), "%s/curve/theme", xdg_cfg);
+	} else if (home && *home) {
+		snprintf(cfg_path, sizeof(cfg_path), "%s/.config/curve/theme", home);
+	} else {
+		return CURVE_THEME_DARK;
+	}
+	FILE *fp = fopen(cfg_path, "r");
+	if (!fp) return CURVE_THEME_DARK;
+	char line[64];
+	enum curve_theme_id th = CURVE_THEME_DARK;
+	if (fgets(line, sizeof(line), fp)) {
+		for (char *p = line; *p; p++) {
+			if (*p == '\r' || *p == '\n' || isspace((unsigned char)*p)) {
+				*p = '\0';
+				break;
+			}
+		}
+		if (strcasecmp(line, "light") == 0) {
+			th = CURVE_THEME_LIGHT;
+		}
+	}
+	fclose(fp);
+	return th;
+}
 
 static void render_fallback_wallpaper(int w, int h, int scrim_pct,
 		enum curve_theme_id theme, uint32_t *out) {
@@ -540,14 +787,13 @@ static void render_fallback_wallpaper(int w, int h, int scrim_pct,
 	for (int y = 0; y < h; y++) {
 		float ny = (float)y / (float)(h > 1 ? h - 1 : 1);
 		for (int x = 0; x < w; x++) {
-			float nx = (float)x / (float)(w > 1 ? w - 1 : 1);
-			float d = sqrtf((nx - 0.5f) * (nx - 0.5f) + (ny - 0.45f) * (ny - 0.45f));
-			float luma = 36.0f + (1.0f - ny) * 24.0f - d * 20.0f;
-			if (luma < 14.0f) luma = 14.0f;
-			if (luma > 88.0f) luma = 88.0f;
-			uint32_t r = (uint32_t)luma;
-			uint32_t g = (uint32_t)(luma * 0.96f);
-			uint32_t b = (uint32_t)(luma * 0.98f);
+			/* Clean twilight horizon gradient fallback */
+			float sky_r = 24.0f + ny * 38.0f;
+			float sky_g = 28.0f + ny * 26.0f;
+			float sky_b = 44.0f + (1.0f - ny) * 28.0f;
+			uint32_t r = (uint32_t)sky_r;
+			uint32_t g = (uint32_t)sky_g;
+			uint32_t b = (uint32_t)sky_b;
 			r = (r * inv + sr * sa + 127u) / 255u;
 			g = (g * inv + sg * sa + 127u) / 255u;
 			b = (b * inv + sb * sa + 127u) / 255u;
@@ -556,40 +802,26 @@ static void render_fallback_wallpaper(int w, int h, int scrim_pct,
 	}
 }
 
-bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
-		int scrim_pct, enum curve_theme_id theme, uint32_t *out_pixels) {
-	if (!out_pixels || dst_w <= 0 || dst_h <= 0) {
-		return false;
-	}
-	if (scrim_pct < 0) scrim_pct = 0;
-	if (scrim_pct > 100) scrim_pct = 100;
-
-	const char *path = (png_path && *png_path) ? png_path : CURVE_WALLPAPER_DEFAULT;
+static unsigned char *decode_png_rgba(const char *path, int *out_w, int *out_h) {
 	FILE *fp = fopen(path, "rb");
-	if (!fp) {
-		render_fallback_wallpaper(dst_w, dst_h, scrim_pct, theme, out_pixels);
-		return false;
-	}
+	if (!fp) return NULL;
 
 	unsigned char sig[8];
 	if (fread(sig, 1, 8, fp) != 8 || png_sig_cmp(sig, 0, 8) != 0) {
 		fclose(fp);
-		render_fallback_wallpaper(dst_w, dst_h, scrim_pct, theme, out_pixels);
-		return false;
+		return NULL;
 	}
 
 	png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
 	if (!png) {
 		fclose(fp);
-		render_fallback_wallpaper(dst_w, dst_h, scrim_pct, theme, out_pixels);
-		return false;
+		return NULL;
 	}
 	png_infop info = png_create_info_struct(png);
 	if (!info) {
 		png_destroy_read_struct(&png, NULL, NULL);
 		fclose(fp);
-		render_fallback_wallpaper(dst_w, dst_h, scrim_pct, theme, out_pixels);
-		return false;
+		return NULL;
 	}
 
 	unsigned char *src_data = NULL;
@@ -599,8 +831,7 @@ bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
 		free(src_data);
 		png_destroy_read_struct(&png, &info, NULL);
 		fclose(fp);
-		render_fallback_wallpaper(dst_w, dst_h, scrim_pct, theme, out_pixels);
-		return false;
+		return NULL;
 	}
 
 	png_init_io(png, fp);
@@ -612,7 +843,7 @@ bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
 	int color_type = png_get_color_type(png, info);
 	int bit_depth = png_get_bit_depth(png, info);
 
-	if (src_w == 0 || src_h == 0 || src_w > 8192 || src_h > 8192) {
+	if (src_w == 0 || src_h == 0 || src_w > 12288 || src_h > 12288) {
 		longjmp(png_jmpbuf(png), 1);
 	}
 	if (bit_depth == 16) png_set_strip_16(png);
@@ -628,6 +859,9 @@ bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
 	png_read_update_info(png, info);
 
 	size_t rowbytes = png_get_rowbytes(png, info);
+	if (rowbytes != (size_t)src_w * 4) {
+		longjmp(png_jmpbuf(png), 1);
+	}
 	src_data = malloc(rowbytes * (size_t)src_h);
 	rows = malloc(sizeof(png_bytep) * (size_t)src_h);
 	if (!src_data || !rows) {
@@ -641,7 +875,150 @@ bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
 	png_destroy_read_struct(&png, &info, NULL);
 	fclose(fp);
 	free(rows);
-	rows = NULL;
+
+	*out_w = (int)src_w;
+	*out_h = (int)src_h;
+	return src_data;
+}
+
+static unsigned char *decode_webp_via_dwebp(const char *path, int *out_w, int *out_h) {
+	if (access("/usr/bin/dwebp", X_OK) != 0) return NULL;
+	FILE *fp = fopen(path, "rb");
+	if (!fp) return NULL;
+	unsigned char hdr[12];
+	size_t nr = fread(hdr, 1, sizeof(hdr), fp);
+	fclose(fp);
+	if (nr != 12 || memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WEBP", 4) != 0) {
+		return NULL;
+	}
+
+	int pfd[2];
+	if (pipe(pfd) != 0) return NULL;
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return NULL;
+	}
+	if (pid == 0) {
+		close(pfd[0]);
+		dup2(pfd[1], STDOUT_FILENO);
+		close(pfd[1]);
+		int devnull = open("/dev/null", O_WRONLY);
+		if (devnull >= 0) {
+			dup2(devnull, STDERR_FILENO);
+			close(devnull);
+		}
+		char *const argv[] = { "/usr/bin/dwebp", (char *)path, "-ppm", "-o", "-", NULL };
+		execv("/usr/bin/dwebp", argv);
+		_exit(127);
+	}
+	close(pfd[1]);
+
+	size_t cap = 1024 * 1024;
+	size_t len = 0;
+	unsigned char *ppm = malloc(cap);
+	if (ppm) {
+		for (;;) {
+			if (len + 65536 > cap) {
+				if (cap >= 128u * 1024u * 1024u) {
+					free(ppm);
+					ppm = NULL;
+					break;
+				}
+				cap *= 2;
+				unsigned char *nb = realloc(ppm, cap);
+				if (!nb) {
+					free(ppm);
+					ppm = NULL;
+					break;
+				}
+				ppm = nb;
+			}
+			ssize_t r = read(pfd[0], ppm + len, 65536);
+			if (r < 0) {
+				if (errno == EINTR) continue;
+				free(ppm);
+				ppm = NULL;
+				break;
+			}
+			if (r == 0) break;
+			len += (size_t)r;
+		}
+	}
+	close(pfd[0]);
+	int st = 0;
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+	}
+	if (!ppm || !WIFEXITED(st) || WEXITSTATUS(st) != 0 || len == 0) {
+		free(ppm);
+		return NULL;
+	}
+	int comp = 0;
+	unsigned char *rgba = stbi_load_from_memory(ppm, (int)len, out_w, out_h, &comp, 4);
+	free(ppm);
+	return rgba;
+}
+
+static const unsigned char *load_wallpaper_rgba_cached(const char *path,
+		int *out_w, int *out_h) {
+	struct stat st;
+	if (!path || !*path || stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+		return NULL;
+	}
+	if (g_wp_cache.rgba &&
+			strcmp(g_wp_cache.path, path) == 0 &&
+			g_wp_cache.mtime == st.st_mtime &&
+			g_wp_cache.fsize == st.st_size &&
+			g_wp_cache.w > 0 && g_wp_cache.h > 0) {
+		*out_w = g_wp_cache.w;
+		*out_h = g_wp_cache.h;
+		return g_wp_cache.rgba;
+	}
+
+	int w = 0, h = 0, comp = 0;
+	unsigned char *rgba = decode_png_rgba(path, &w, &h);
+	if (!rgba) {
+		rgba = stbi_load(path, &w, &h, &comp, 4);
+	}
+	if (!rgba) {
+		rgba = decode_webp_via_dwebp(path, &w, &h);
+	}
+	if (!rgba || w <= 0 || h <= 0 || w > 12288 || h > 12288) {
+		free(rgba);
+		return NULL;
+	}
+
+	free(g_wp_cache.rgba);
+	snprintf(g_wp_cache.path, sizeof(g_wp_cache.path), "%s", path);
+	g_wp_cache.mtime = st.st_mtime;
+	g_wp_cache.fsize = st.st_size;
+	g_wp_cache.w = w;
+	g_wp_cache.h = h;
+	g_wp_cache.rgba = rgba;
+
+	*out_w = w;
+	*out_h = h;
+	return g_wp_cache.rgba;
+}
+
+bool ui_render_wallpaper(const char *img_path, int dst_w, int dst_h,
+		int scrim_pct, enum curve_theme_id theme, uint32_t *out_pixels) {
+	if (!out_pixels || dst_w <= 0 || dst_h <= 0) {
+		return false;
+	}
+	if (scrim_pct < 0) scrim_pct = 0;
+	if (scrim_pct > 100) scrim_pct = 100;
+
+	const char *path = (img_path && *img_path) ? img_path : CURVE_WALLPAPER_DEFAULT;
+	int src_w = 0, src_h = 0;
+	const unsigned char *src_data = load_wallpaper_rgba_cached(path, &src_w, &src_h);
+	if (!src_data) {
+		render_fallback_wallpaper(dst_w, dst_h, scrim_pct, theme, out_pixels);
+		return false;
+	}
+
+	size_t rowbytes = (size_t)src_w * 4;
 
 	/* Cover-scale (preserve aspect ratio, center crop) with bilinear filter + scrim */
 	double scale_x = (double)dst_w / (double)src_w;
@@ -664,7 +1041,7 @@ bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
 		if (sy < 0.0) sy = 0.0;
 		if (sy > (double)(src_h - 1)) sy = (double)(src_h - 1);
 		int y0 = (int)sy;
-		int y1 = (y0 + 1 < (int)src_h) ? y0 + 1 : y0;
+		int y1 = (y0 + 1 < src_h) ? y0 + 1 : y0;
 		uint32_t fy = (uint32_t)((sy - (double)y0) * 256.0 + 0.5);
 		uint32_t ify = 256u - fy;
 		const unsigned char *r0 = src_data + (size_t)y0 * rowbytes;
@@ -676,7 +1053,7 @@ bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
 			if (sx < 0.0) sx = 0.0;
 			if (sx > (double)(src_w - 1)) sx = (double)(src_w - 1);
 			int x0 = (int)sx;
-			int x1 = (x0 + 1 < (int)src_w) ? x0 + 1 : x0;
+			int x1 = (x0 + 1 < src_w) ? x0 + 1 : x0;
 			uint32_t fx = (uint32_t)((sx - (double)x0) * 256.0 + 0.5);
 			uint32_t ifx = 256u - fx;
 
@@ -694,14 +1071,15 @@ bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
 			uint32_t gg = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768u) >> 16;
 			uint32_t bb = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768u) >> 16;
 
-			rr = (rr * inv + sr * sa + 127u) / 255u;
-			gg = (gg * inv + sg * sa + 127u) / 255u;
-			bb = (bb * inv + sb * sa + 127u) / 255u;
+			if (sa > 0) {
+				rr = (rr * inv + sr * sa + 127u) / 255u;
+				gg = (gg * inv + sg * sa + 127u) / 255u;
+				bb = (bb * inv + sb * sa + 127u) / 255u;
+			}
 
 			dst_row[x] = 0xff000000u | (rr << 16) | (gg << 8) | bb;
 		}
 	}
 
-	free(src_data);
 	return true;
 }

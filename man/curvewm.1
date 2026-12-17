@@ -21,25 +21,25 @@ manager built on
 .Sy fcft ,
 and
 .Sy libpng .
-It provides 10 workspaces, a 3-mode hybrid layout engine
+It provides 10 workspaces, multi-monitor per-output bars and layouts, a 3-mode
+hybrid layout engine
 .Pq Master-Stack with 10px gaps, Gapless with 2px dividers, and Free Floating ,
-a bundled architectural brutalist concrete wallpaper with configurable matte
-dark scrim
-.Pq auto-yielding to external background layer surfaces such as Ic swaybg ,
-a 38-pixel Kerno-style top status bar with Pebble icons, live hardware
-telemetry, auto-hiding MPRIS media controls, and clickable pill triggers
-.Pq auto-hiding when an external top bar claims an exclusive zone or with Fl -no-bar ,
-frameless terminal windows for
-.Ic foot
-and
-.Ic st ,
-refined 36-pixel server-side titlebars for non-terminal windows,
-a UNIX IPC control socket
+multi-format picture wallpapers
+.Pq JPEG, PNG, BMP, TGA, and optional WebP
+with bilinear cover-scaling per output and zero default scrim, frameless
+windows with a 2-pixel
+.Sq #EA8383
+active focus border and 1-pixel inactive border
+.Pq 0-pixel in gapless mode ,
+a 38-pixel Kerno-style top status bar with Pebble icons and live hardware
+telemetry, a UNIX IPC control socket
 .Pq Pa $XDG_RUNTIME_DIR/curvewm.sock
 controlled by
 .Ic curvewm-ctl ,
 and support for
 .Sq wlr-layer-shell-v1 ,
+.Sq ext-session-lock-v1 ,
+.Sq wlr-gamma-control-unstable-v1 ,
 .Sq ext-idle-notify-v1 ,
 and
 .Sq wlr-output-power-management-v1 .
@@ -74,6 +74,10 @@ Cycle layout mode: Master-Stack, Gapless, Floating.
 Decrease or increase the master pane split ratio.
 .It Ic Alt+J , Alt+K , Alt+Tab
 Cycle focus across visible windows on the active workspace.
+.It Ic Alt+Comma , Alt+Period
+Focus the previous or next connected monitor.
+.It Ic Alt+Shift+Comma , Alt+Shift+Period
+Move the focused window to the previous or next connected monitor.
 .It Ic Alt+Shift+Return
 Promote the focused window to the master slot.
 .It Ic Alt+Return
@@ -105,7 +109,7 @@ Terminate the compositor session cleanly.
 Capture a full-screen or region screenshot to
 .Pa ~/Pictures/Screenshots .
 .It Ic XF86Audio* , XF86MonBrightness*
-Adjust volume, mute, media playback, and display backlight via
+Adjust volume, mute, media playback, and real monitor brightness via
 .Ic curve-hotkey .
 .It Ic Alt+LeftClick , Alt+RightClick
 Move or resize the window under the pointer interactively.
@@ -124,11 +128,17 @@ is unavailable.
 Defaults to
 .Dq fuzzel .
 .It Ev CURVEWM_FONT
-Override fontconfig pattern for status bar and titlebar typography.
+Override fontconfig pattern for status bar typography.
 .It Ev CURVEWM_WALLPAPER
-Path to an alternate PNG wallpaper.
-Defaults to
-.Pa /usr/share/backgrounds/curve/concrete.png .
+Path to an explicit picture wallpaper override.
+Otherwise resolves
+.Pa ~/.config/curve/wallpaper ,
+then
+.Pa ~/Pictures/Wallpaper
+or
+.Pa ~/Pictures/Wallpapers ,
+then
+.Pa /usr/share/backgrounds/curve/default.jpg .
 .It Ev XDG_RUNTIME_DIR
 Directory for the Wayland socket and
 .Pa curvewm.sock .

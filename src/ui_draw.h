@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * ui_draw.h - Shared pixman/ARGB8888 drawing primitives, Curve Matte Dark /
- * Daylight Paper palettes, fcft typography, and PNG wallpaper loader.
+ * Daylight Paper palettes, fcft typography, and multi-format picture wallpaper
+ * loader (.jpg/.jpeg, .png, .bmp, .tga, and optional .webp).
  */
 #ifndef CURVE_UI_DRAW_H
 #define CURVE_UI_DRAW_H
@@ -9,6 +10,7 @@
 #include <fcft/fcft.h>
 #include <pixman.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Pebble 1.1.0 UTF-8 glyph constants (U+E000..U+E15A) */
@@ -57,7 +59,7 @@
 #define PEBBLE_APP_TEXT        "\xee\x84\xb4" /* U+E134 */
 #define PEBBLE_CURVE           "\xee\x85\x9a" /* U+E15A */
 
-#define CURVE_WALLPAPER_DEFAULT "/usr/share/backgrounds/curve/concrete.png"
+#define CURVE_WALLPAPER_DEFAULT "/usr/share/backgrounds/curve/default.jpg"
 
 enum curve_theme_id {
 	CURVE_THEME_DARK = 0,
@@ -128,8 +130,14 @@ int ui_baseline_for_box(struct fcft_font *font, int box_y, int box_h);
 bool ui_fonts_init(struct curve_fonts *fonts);
 void ui_fonts_fini(struct curve_fonts *fonts);
 
-/* Wallpaper PNG loader with cover scaling and scrim overlay (outputs opaque ARGB8888) */
-bool ui_render_wallpaper(const char *png_path, int dst_w, int dst_h,
+/* Multi-format picture wallpaper loader with bilinear cover scaling and scrim */
+bool ui_is_supported_wallpaper_ext(const char *path);
+bool ui_resolve_initial_wallpaper(char *out_path, size_t cap);
+bool ui_expand_wallpaper_path(const char *raw_path, char *out_path, size_t cap);
+bool ui_save_wallpaper_config(const char *path);
+enum curve_theme_id ui_load_initial_theme(void);
+bool ui_render_wallpaper(const char *img_path, int dst_w, int dst_h,
 	int scrim_pct, enum curve_theme_id theme, uint32_t *out_pixels);
+void ui_wallpaper_cache_free(void);
 
 #endif /* CURVE_UI_DRAW_H */

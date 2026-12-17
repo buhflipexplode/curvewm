@@ -76,8 +76,11 @@ if command -v runsvdir-user >/dev/null 2>&1; then
 fi
 
 autostart=""
+if command -v curve-theme >/dev/null 2>&1; then
+	autostart="${autostart}curve-theme apply >/dev/null 2>&1 || :; "
+fi
 if command -v curve-shell >/dev/null 2>&1; then
-	autostart="curve-shell --daemon >/dev/null 2>&1 & "
+	autostart="${autostart}curve-shell --daemon >/dev/null 2>&1 & "
 fi
 
 rc=0

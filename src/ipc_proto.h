@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * ipc_proto.h - Shared UNIX socket path and JSON formatting helpers for
+ * ipc_proto.h - Shared UNIX socket path and KV/JSON formatting helpers for
  * curvewm, curvewm-x11, and curvewm-ctl.
  */
 #ifndef CURVE_IPC_PROTO_H
@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#define CURVE_MAX_OUTPUTS 16
 
 static inline void curve_ipc_socket_path(char *buf, size_t len, bool is_x11) {
 	const char *xdg = getenv("XDG_RUNTIME_DIR");
@@ -58,6 +60,15 @@ static inline size_t curve_json_escape(char *dst, size_t cap, const char *src) {
 	return out;
 }
 
+struct curve_output_info {
+	char name[64];
+	int x;
+	int y;
+	int w;
+	int h;
+	int focused;
+};
+
 struct curve_status_snapshot {
 	const char *backend; /* "wayland" or "x11" */
 	int ws;              /* 1..10 */
@@ -65,6 +76,8 @@ struct curve_status_snapshot {
 	const char *layout;  /* "master-stack", "gapless", "floating" */
 	const char *theme;   /* "dark", "light" */
 	int scrim;           /* 0..100 */
+	int brightness;      /* 5..100 */
+	const char *wallpaper;
 	int bar_height;
 	int bar_visible;
 	uint64_t focused_id;
@@ -75,12 +88,22 @@ struct curve_status_snapshot {
 	int focused_floating;
 	int focused_minimized;
 	int window_count;
+	const struct curve_output_info *outputs;
+	int output_count;
+	const char *active_output;
+	int active_output_x;
+	int active_output_y;
+	int active_output_w;
+	int active_output_h;
 	const char **apps_running;
 	int apps_count;
 };
 
 static inline int curve_format_status_kv(char *buf, size_t cap,
 		const struct curve_status_snapshot *st) {
+	int bright = st->brightness > 0 ? st->brightness : 100;
+	const char *act_out = (st->active_output && st->active_output[0])
+		? st->active_output : "default";
 	int off = snprintf(buf, cap,
 		"backend=%s\n"
 		"ws=%d\n"
@@ -88,6 +111,8 @@ static inline int curve_format_status_kv(char *buf, size_t cap,
 		"layout=%s\n"
 		"theme=%s\n"
 		"scrim=%d\n"
+		"brightness=%d\n"
+		"wallpaper=%s\n"
 		"bar_height=%d\n"
 		"bar_visible=%d\n"
 		"focused_id=%llu\n"
@@ -98,13 +123,18 @@ static inline int curve_format_status_kv(char *buf, size_t cap,
 		"focused_floating=%d\n"
 		"focused_minimized=%d\n"
 		"window_count=%d\n"
-		"apps_running=",
+		"output_count=%d\n"
+		"active_output=%s\n"
+		"active_output_geom=%d,%d,%d,%d\n"
+		"outputs=",
 		st->backend ? st->backend : "wayland",
 		st->ws,
 		(unsigned int)st->ws_occupied,
 		st->layout ? st->layout : "master-stack",
 		st->theme ? st->theme : "dark",
 		st->scrim,
+		bright,
+		st->wallpaper ? st->wallpaper : "",
 		st->bar_height,
 		st->bar_visible,
 		(unsigned long long)st->focused_id,
@@ -114,8 +144,30 @@ static inline int curve_format_status_kv(char *buf, size_t cap,
 		st->focused_fullscreen ? 1 : 0,
 		st->focused_floating ? 1 : 0,
 		st->focused_minimized ? 1 : 0,
-		st->window_count);
+		st->window_count,
+		st->output_count,
+		act_out,
+		st->active_output_x,
+		st->active_output_y,
+		st->active_output_w,
+		st->active_output_h);
 	if (off < 0 || (size_t)off >= cap) return (int)cap - 1;
+
+	if (st->outputs && st->output_count > 0) {
+		for (int i = 0; i < st->output_count; i++) {
+			const struct curve_output_info *oi = &st->outputs[i];
+			int n = snprintf(buf + off, cap - (size_t)off, "%s%s:%d,%d,%d,%d:%d",
+				i > 0 ? ";" : "",
+				oi->name[0] ? oi->name : "output",
+				oi->x, oi->y, oi->w, oi->h, oi->focused ? 1 : 0);
+			if (n < 0 || (size_t)(off + n) >= cap) break;
+			off += n;
+		}
+	}
+
+	int na = snprintf(buf + off, cap - (size_t)off, "\napps_running=");
+	if (na > 0 && (size_t)(off + na) < cap) off += na;
+
 	for (int i = 0; i < st->apps_count; i++) {
 		int n = snprintf(buf + off, cap - (size_t)off, "%s%s",
 			i > 0 ? "," : "", st->apps_running[i]);
@@ -131,24 +183,37 @@ static inline int curve_format_status_json(char *buf, size_t cap,
 		const struct curve_status_snapshot *st) {
 	char esc_app[256];
 	char esc_title[512];
+	char esc_wp[1024];
+	char esc_aout[128];
+	int bright = st->brightness > 0 ? st->brightness : 100;
+
 	curve_json_escape(esc_app, sizeof(esc_app),
 		(st->focused_app && st->focused_app[0]) ? st->focused_app : "Desktop");
 	curve_json_escape(esc_title, sizeof(esc_title),
 		st->focused_title ? st->focused_title : "");
+	curve_json_escape(esc_wp, sizeof(esc_wp),
+		st->wallpaper ? st->wallpaper : "");
+	curve_json_escape(esc_aout, sizeof(esc_aout),
+		(st->active_output && st->active_output[0]) ? st->active_output : "default");
 
 	int off = snprintf(buf, cap,
 		"{\"backend\":\"%s\",\"ws\":%d,\"ws_occupied\":%u,\"layout\":\"%s\","
-		"\"theme\":\"%s\",\"scrim\":%d,\"bar_height\":%d,\"bar_visible\":%d,"
+		"\"theme\":\"%s\",\"scrim\":%d,\"brightness\":%d,\"wallpaper\":\"%s\","
+		"\"bar_height\":%d,\"bar_visible\":%d,"
 		"\"focused_id\":%llu,\"focused_app\":\"%s\",\"focused_title\":\"%s\","
 		"\"focused_maximized\":%d,\"focused_fullscreen\":%d,"
 		"\"focused_floating\":%d,\"focused_minimized\":%d,"
-		"\"window_count\":%d,\"apps_running\":[",
+		"\"window_count\":%d,\"output_count\":%d,\"active_output\":\"%s\","
+		"\"active_output_x\":%d,\"active_output_y\":%d,"
+		"\"active_output_w\":%d,\"active_output_h\":%d,\"outputs\":[",
 		st->backend ? st->backend : "wayland",
 		st->ws,
 		(unsigned int)st->ws_occupied,
 		st->layout ? st->layout : "master-stack",
 		st->theme ? st->theme : "dark",
 		st->scrim,
+		bright,
+		esc_wp,
 		st->bar_height,
 		st->bar_visible,
 		(unsigned long long)st->focused_id,
@@ -158,8 +223,32 @@ static inline int curve_format_status_json(char *buf, size_t cap,
 		st->focused_fullscreen ? 1 : 0,
 		st->focused_floating ? 1 : 0,
 		st->focused_minimized ? 1 : 0,
-		st->window_count);
+		st->window_count,
+		st->output_count,
+		esc_aout,
+		st->active_output_x,
+		st->active_output_y,
+		st->active_output_w,
+		st->active_output_h);
 	if (off < 0 || (size_t)off >= cap) return (int)cap - 1;
+
+	if (st->outputs && st->output_count > 0) {
+		for (int i = 0; i < st->output_count; i++) {
+			const struct curve_output_info *oi = &st->outputs[i];
+			char esc_oname[128];
+			curve_json_escape(esc_oname, sizeof(esc_oname),
+				oi->name[0] ? oi->name : "output");
+			int n = snprintf(buf + off, cap - (size_t)off,
+				"%s{\"name\":\"%s\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"focused\":%d}",
+				i > 0 ? "," : "", esc_oname,
+				oi->x, oi->y, oi->w, oi->h, oi->focused ? 1 : 0);
+			if (n < 0 || (size_t)(off + n) >= cap) break;
+			off += n;
+		}
+	}
+
+	int na = snprintf(buf + off, cap - (size_t)off, "],\"apps_running\":[");
+	if (na > 0 && (size_t)(off + na) < cap) off += na;
 
 	for (int i = 0; i < st->apps_count; i++) {
 		char esc_item[256];

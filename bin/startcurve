@@ -71,6 +71,9 @@ if command -v runsvdir-user >/dev/null 2>&1; then
 fi
 
 autostart=""
+if command -v curve-theme >/dev/null 2>&1; then
+	autostart="${autostart}curve-theme apply >/dev/null 2>&1 || :; "
+fi
 if command -v mako >/dev/null 2>&1; then
 	autostart="${autostart}mako >/dev/null 2>&1 & "
 fi
