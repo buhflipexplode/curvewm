@@ -10,13 +10,17 @@ CC ?= cc
 WL_PKGS = wlroots-0.18 wayland-server xkbcommon pixman-1 fcft libdrm
 X11_PKGS = xcb xcb-keysyms xkbcommon pixman-1 fcft
 LAYER_SHELL_XML = protocols/wlr-layer-shell-unstable-v1.xml
+OUTPUT_POWER_XML = protocols/wlr-output-power-management-unstable-v1.xml
 
 CFLAGS ?= -O2
 WARNFLAGS = -Wall -Wextra -Wno-unused-parameter
 BASE_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -I. $(WARNFLAGS) $(CFLAGS)
 
-TARGETS ?= curvewm curvewm-x11 yserver-wrap
-GEN_HEADERS = xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h
+TARGETS ?= curvewm curvewm-x11 yserver-wrap curve-dpms
+GEN_HEADERS = xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+	wlr-output-power-management-unstable-v1-protocol.h \
+	wlr-output-power-management-unstable-v1-client-protocol.h \
+	wlr-output-power-management-unstable-v1-protocol.c
 
 all: $(TARGETS)
 
@@ -27,9 +31,23 @@ xdg-shell-protocol.h:
 wlr-layer-shell-unstable-v1-protocol.h: $(LAYER_SHELL_XML)
 	$(WAYLAND_SCANNER) server-header $(LAYER_SHELL_XML) $@
 
-curvewm: src/curvewm.c $(GEN_HEADERS)
+wlr-output-power-management-unstable-v1-protocol.h: $(OUTPUT_POWER_XML)
+	$(WAYLAND_SCANNER) server-header $(OUTPUT_POWER_XML) $@
+
+wlr-output-power-management-unstable-v1-client-protocol.h: $(OUTPUT_POWER_XML)
+	$(WAYLAND_SCANNER) client-header $(OUTPUT_POWER_XML) $@
+
+wlr-output-power-management-unstable-v1-protocol.c: $(OUTPUT_POWER_XML)
+	$(WAYLAND_SCANNER) private-code $(OUTPUT_POWER_XML) $@
+
+curvewm: src/curvewm.c xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h wlr-output-power-management-unstable-v1-protocol.h
 	$(CC) $(BASE_CFLAGS) -DWLR_USE_UNSTABLE $$($(PKG_CONFIG) --cflags $(WL_PKGS)) \
 		-o $@ src/curvewm.c $(LDFLAGS) $$($(PKG_CONFIG) --libs $(WL_PKGS))
+
+curve-dpms: src/curve-dpms.c wlr-output-power-management-unstable-v1-client-protocol.h wlr-output-power-management-unstable-v1-protocol.c
+	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags wayland-client) \
+		-o $@ src/curve-dpms.c wlr-output-power-management-unstable-v1-protocol.c \
+		$(LDFLAGS) $$($(PKG_CONFIG) --libs wayland-client)
 
 curvewm-x11: src/curvewm-x11.c
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags $(X11_PKGS)) \
@@ -47,6 +65,7 @@ install: $(TARGETS)
 	install -m 755 curvewm $(DESTDIR)$(BINDIR)/curvewm
 	install -m 4755 yserver-wrap $(DESTDIR)$(PREFIX)/lib/curvewm/yserver-wrap
 	install -m 755 bin/curve-hotkey $(DESTDIR)$(PREFIX)/lib/curvewm/curve-hotkey
+	install -m 755 curve-dpms $(DESTDIR)$(PREFIX)/lib/curvewm/curve-dpms
 	install -m 755 bin/curve-logout $(DESTDIR)$(BINDIR)/curve-logout
 	install -m 755 bin/startcurve $(DESTDIR)$(BINDIR)/startcurve
 	install -m 755 bin/startcurve-x11 $(DESTDIR)$(BINDIR)/startcurve-x11
@@ -62,11 +81,12 @@ install: $(TARGETS)
 
 check: $(TARGETS)
 	./curvewm -h >/dev/null 2>&1
+	./curve-dpms -h >/dev/null 2>&1
 	if [ -f curvewm-x11 ]; then ./curvewm-x11 -h >/dev/null 2>&1; fi
 	if command -v oksh >/dev/null 2>&1; then oksh -n bin/startcurve && oksh -n bin/startcurve-x11 && oksh -n bin/starty && oksh -n bin/curve-hotkey && oksh -n bin/curve-logout; fi
 	if command -v mandoc >/dev/null 2>&1; then mandoc -Tlint man/curvewm.1 && mandoc -Tlint man/curvewm-x11.1; fi
 
 clean:
-	rm -f curvewm curvewm-x11 yserver-wrap $(GEN_HEADERS)
+	rm -f curvewm curvewm-x11 yserver-wrap curve-dpms $(GEN_HEADERS)
 
 .PHONY: all install check clean

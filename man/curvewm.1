@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: 0BSD
-.Dd October 10, 2025
+.Dd December 17, 2026
 .Dt CURVEWM 1
 .Os
 .Sh NAME
@@ -28,7 +28,14 @@ borders and titlebars for
 .Sq xdg_toplevel
 surfaces, and
 .Sq wlr-layer-shell-v1
-support for launchers and overlays.
+support for launchers and overlays,
+.Sq ext-idle-notify-v1
+for idle daemons such as
+.Ic swayidle ,
+and
+.Sq wlr-output-power-management-v1
+for display power control
+.Pq with Pa /usr/lib/curvewm/curve-dpms .
 .Pp
 If hardware-accelerated rendering cannot be initialized on the active DRM/KMS
 device,

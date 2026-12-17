@@ -40,12 +40,14 @@
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_input_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_output_management_v1.h>
+#include <wlr/types/wlr_output_power_management_v1.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_screencopy_v1.h>
@@ -170,11 +172,14 @@ struct curve_server {
 	struct wl_event_source *yserver_timer;
 	const char *pending_startup_cmd;
 
-	/* Outputs & output management (wlr-randr, grim/slurp) */
+	/* Outputs & output management (wlr-randr, grim/slurp, swayidle/DPMS) */
 	struct wlr_output_layout *output_layout;
 	struct wlr_output_manager_v1 *output_mgr;
 	struct wl_listener output_mgr_apply;
 	struct wl_listener output_mgr_test;
+	struct wlr_idle_notifier_v1 *idle_notifier;
+	struct wlr_output_power_manager_v1 *output_power_mgr;
+	struct wl_listener output_power_set_mode;
 	struct wl_list outputs;
 	struct wl_listener new_output;
 };
@@ -1077,6 +1082,10 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 	struct curve_server *server = keyboard->server;
 	struct wlr_keyboard_key_event *event = data;
 
+	if (server->idle_notifier && server->seat) {
+		wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+	}
+
 	uint32_t keycode = event->keycode + 8;
 	const xkb_keysym_t *syms;
 	int nsyms = xkb_state_key_get_syms(
@@ -1408,6 +1417,9 @@ static void process_cursor_motion(struct curve_server *server, uint32_t time_mse
 static void server_cursor_motion(struct wl_listener *listener, void *data) {
 	struct curve_server *server = wl_container_of(listener, server, cursor_motion);
 	struct wlr_pointer_motion_event *event = data;
+	if (server->idle_notifier && server->seat) {
+		wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+	}
 	wlr_cursor_move(server->cursor, &event->pointer->base,
 		event->delta_x, event->delta_y);
 	process_cursor_motion(server, event->time_msec);
@@ -1416,6 +1428,9 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 static void server_cursor_motion_absolute(struct wl_listener *listener, void *data) {
 	struct curve_server *server = wl_container_of(listener, server, cursor_motion_absolute);
 	struct wlr_pointer_motion_absolute_event *event = data;
+	if (server->idle_notifier && server->seat) {
+		wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+	}
 	wlr_cursor_warp_absolute(server->cursor, &event->pointer->base,
 		event->x, event->y);
 	process_cursor_motion(server, event->time_msec);
@@ -1424,6 +1439,10 @@ static void server_cursor_motion_absolute(struct wl_listener *listener, void *da
 static void server_cursor_button(struct wl_listener *listener, void *data) {
 	struct curve_server *server = wl_container_of(listener, server, cursor_button);
 	struct wlr_pointer_button_event *event = data;
+
+	if (server->idle_notifier && server->seat) {
+		wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+	}
 
 	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
 		reset_cursor_mode(server);
@@ -1492,6 +1511,9 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 static void server_cursor_axis(struct wl_listener *listener, void *data) {
 	struct curve_server *server = wl_container_of(listener, server, cursor_axis);
 	struct wlr_pointer_axis_event *event = data;
+	if (server->idle_notifier && server->seat) {
+		wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+	}
 	wlr_seat_pointer_notify_axis(server->seat, event->time_msec,
 		event->orientation, event->delta, event->delta_discrete,
 		event->source, event->relative_direction);
@@ -2429,6 +2451,23 @@ static void handle_output_mgr_test(struct wl_listener *listener, void *data) {
 	apply_output_config(server, data, true);
 }
 
+static void handle_output_power_set_mode(struct wl_listener *listener, void *data) {
+	struct curve_server *server = wl_container_of(listener, server, output_power_set_mode);
+	struct wlr_output_power_v1_set_mode_event *event = data;
+	if (!event || !event->output) {
+		return;
+	}
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+	wlr_output_state_set_enabled(&state, event->mode == ZWLR_OUTPUT_POWER_V1_MODE_ON);
+	if (!wlr_output_commit_state(event->output, &state)) {
+		wlr_log(WLR_ERROR, "output power commit failed for %s (mode=%d)",
+			event->output->name, (int)event->mode);
+	}
+	wlr_output_state_finish(&state);
+	update_output_manager_config(server);
+}
+
 static void output_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_output *output = wl_container_of(listener, output, destroy);
@@ -2700,6 +2739,13 @@ int main(int argc, char *argv[]) {
 	wl_signal_add(&server.output_mgr->events.apply, &server.output_mgr_apply);
 	server.output_mgr_test.notify = handle_output_mgr_test;
 	wl_signal_add(&server.output_mgr->events.test, &server.output_mgr_test);
+	server.idle_notifier = wlr_idle_notifier_v1_create(server.wl_display);
+	server.output_power_mgr = wlr_output_power_manager_v1_create(server.wl_display);
+	if (server.output_power_mgr) {
+		server.output_power_set_mode.notify = handle_output_power_set_mode;
+		wl_signal_add(&server.output_power_mgr->events.set_mode,
+			&server.output_power_set_mode);
+	}
 	wl_list_init(&server.outputs);
 	server.new_output.notify = server_new_output;
 	wl_signal_add(&server.backend->events.new_output, &server.new_output);
