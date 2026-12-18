@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * test_curvewm.c - Unit and integration tests for curvewm 0.2.3 shared modules
+ * test_curvewm.c - Unit and integration tests for curvewm 0.2.4 shared modules
  * (ui_draw 4-color semantic palettes & picture wallpapers, sys_telemetry, layout,
  * bar_render 4-color icon rules, ipc_proto, xcursor_file Xcur loader,
  * curve-brightness, and curve-power-ctl S3 wakeup sanitizer).

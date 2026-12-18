@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * curvewm - Wayland desktop compositor and hybrid tiling/floating window manager
- * for Curve Linux (0.2.3).
+ * for Curve Linux (0.2.4).
  *
  * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, stb_image,
  * and libxkbcommon.
@@ -70,6 +70,8 @@
 #include <wlr/types/wlr_single_pixel_buffer_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_virtual_keyboard_v1.h>
+#include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
@@ -211,7 +213,12 @@ struct curve_server {
 	struct wl_listener new_input;
 	struct wl_listener request_cursor;
 	struct wl_listener request_set_selection;
+	struct wlr_virtual_keyboard_manager_v1 *virtual_kbd_mgr;
+	struct wl_listener new_virtual_keyboard;
+	struct wlr_virtual_pointer_manager_v1 *virtual_ptr_mgr;
+	struct wl_listener new_virtual_pointer;
 	struct wl_list keyboards;
+	bool has_had_keyboard;
 
 	enum curve_cursor_mode cursor_mode;
 	struct curve_view *grabbed_view;
@@ -410,6 +417,11 @@ static void process_cursor_motion(struct curve_server *server, uint32_t time_mse
 static void reload_and_restore_cursor(struct curve_server *server);
 static void wake_all_outputs(struct curve_server *server, bool schedule_retries);
 static void dismiss_shell_overlays(struct curve_server *server);
+static void update_seat_capabilities(struct curve_server *server);
+static struct wlr_keyboard *ensure_seat_keyboard(struct curve_server *server);
+static void seat_focus_surface(struct curve_server *server,
+		struct wlr_surface *surface, bool force_reenter);
+static void restore_keyboard_focus(struct curve_server *server, bool force_reenter);
 
 /* ---------- Custom Pixman-backed wlr_buffer ---------- */
 
@@ -1098,20 +1110,109 @@ static void arrange_workspace(struct curve_server *server) {
 
 /* ---------- Focus & Window Actions ---------- */
 
+static void update_seat_capabilities(struct curve_server *server) {
+	if (!server || !server->seat) return;
+	if (!wl_list_empty(&server->keyboards)) {
+		server->has_had_keyboard = true;
+	}
+	const char *drop_env = getenv("CURVEWM_DROP_KBD_CAP_ON_EMPTY");
+	bool drop_on_empty = (drop_env && strcmp(drop_env, "1") == 0);
+	uint32_t caps = WL_SEAT_CAPABILITY_POINTER;
+	if (!wl_list_empty(&server->keyboards) || (!drop_on_empty && server->has_had_keyboard)) {
+		caps |= WL_SEAT_CAPABILITY_KEYBOARD;
+	}
+	wlr_seat_set_capabilities(server->seat, caps);
+}
+
+static struct wlr_keyboard *ensure_seat_keyboard(struct curve_server *server) {
+	if (!server || !server->seat) return NULL;
+	struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
+	if (!kb && !wl_list_empty(&server->keyboards)) {
+		struct curve_keyboard *ckb =
+			wl_container_of(server->keyboards.next, ckb, link);
+		kb = ckb->wlr_keyboard;
+		if (kb) {
+			wlr_seat_set_keyboard(server->seat, kb);
+		}
+	}
+	return kb;
+}
+
+static void seat_focus_surface(struct curve_server *server,
+		struct wlr_surface *surface, bool force_reenter) {
+	if (!server || !server->seat || !surface) return;
+	if (force_reenter && server->seat->keyboard_state.focused_surface == surface) {
+		wlr_seat_keyboard_clear_focus(server->seat);
+	}
+	struct wlr_keyboard *kb = ensure_seat_keyboard(server);
+	if (kb) {
+		wlr_seat_keyboard_notify_enter(server->seat, surface,
+			kb->keycodes, kb->num_keycodes, &kb->modifiers);
+	} else {
+		wlr_seat_keyboard_notify_enter(server->seat, surface,
+			NULL, 0, NULL);
+	}
+}
+
+static struct wlr_layer_surface_v1 *find_topmost_interactive_layer(
+		struct curve_server *server) {
+	static const enum zwlr_layer_shell_v1_layer order[2] = {
+		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+		ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+	};
+	for (int pass = 0; pass < 2; pass++) {
+		struct curve_layer_surface *ls;
+		wl_list_for_each(ls, &server->layer_surfaces, link) {
+			struct wlr_layer_surface_v1 *s = ls->layer_surface;
+			if (!s || !s->surface || !s->surface->mapped) continue;
+			if (s->current.layer != order[pass]) continue;
+			if (s->current.keyboard_interactive ==
+					ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
+				return s;
+			}
+		}
+	}
+	return NULL;
+}
+
 static void focus_lock_surface_if_any(struct curve_server *server) {
 	if (!server->locked || !server->cur_lock) return;
 	struct curve_lock_surface *ls;
 	wl_list_for_each(ls, &server->cur_lock->surfaces, link) {
 		if (ls->lock_surface && ls->lock_surface->surface &&
 				ls->lock_surface->surface->mapped) {
-			struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
-			if (kb) {
-				wlr_seat_keyboard_notify_enter(server->seat,
-					ls->lock_surface->surface,
-					kb->keycodes, kb->num_keycodes, &kb->modifiers);
-			}
+			seat_focus_surface(server, ls->lock_surface->surface, false);
 			return;
 		}
+	}
+}
+
+static void restore_keyboard_focus(struct curve_server *server, bool force_reenter) {
+	if (!server || !server->seat) return;
+	if (server->locked) {
+		focus_lock_surface_if_any(server);
+		return;
+	}
+	if (server->focused_layer) {
+		if (!server->focused_layer->surface ||
+				!server->focused_layer->surface->mapped ||
+				server->focused_layer->current.keyboard_interactive ==
+				ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
+			server->focused_layer = NULL;
+		}
+	}
+	if (!server->focused_layer) {
+		server->focused_layer = find_topmost_interactive_layer(server);
+	}
+	if (server->focused_layer && server->focused_layer->surface) {
+		seat_focus_surface(server, server->focused_layer->surface, force_reenter);
+		return;
+	}
+	struct curve_view *fv = focused_view(server);
+	if (fv && view_surface(fv)) {
+		seat_focus_surface(server, view_surface(fv), force_reenter);
+	} else {
+		focus_topmost_view(server);
 	}
 }
 
@@ -1123,12 +1224,15 @@ static void focus_view(struct curve_view *view) {
 	if (server->locked) {
 		return;
 	}
-	if (server->focused_layer &&
-			server->focused_layer->current.keyboard_interactive ==
-			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
-		return;
+	if (server->focused_layer) {
+		if (server->focused_layer->surface &&
+				server->focused_layer->surface->mapped &&
+				server->focused_layer->current.keyboard_interactive ==
+				ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
+			return;
+		}
+		server->focused_layer = NULL;
 	}
-	server->focused_layer = NULL;
 
 	struct wlr_output *vo = view_effective_output(view);
 	if (vo) server->active_output = vo;
@@ -1164,11 +1268,7 @@ static void focus_view(struct curve_view *view) {
 	view_set_activated(view, true);
 	view_update_decoration(view);
 
-	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
-	if (keyboard) {
-		wlr_seat_keyboard_notify_enter(seat, surface,
-			keyboard->keycodes, keyboard->num_keycodes, &keyboard->modifiers);
-	}
+	seat_focus_surface(server, surface, false);
 	update_status_bar(server);
 	ipc_notify_subscribers(server);
 }
@@ -2126,9 +2226,10 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 	}
 
 	uint32_t keycode = event->keycode + 8;
-	const xkb_keysym_t *syms;
-	int nsyms = xkb_state_key_get_syms(
-		keyboard->wlr_keyboard->xkb_state, keycode, &syms);
+	const xkb_keysym_t *syms = NULL;
+	int nsyms = keyboard->wlr_keyboard->xkb_state
+		? xkb_state_key_get_syms(keyboard->wlr_keyboard->xkb_state, keycode, &syms)
+		: 0;
 
 	bool handled = false;
 	uint32_t mods = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
@@ -2211,11 +2312,17 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 static void keyboard_handle_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_keyboard *keyboard = wl_container_of(listener, keyboard, destroy);
+	struct curve_server *server = keyboard->server;
 	wl_list_remove(&keyboard->modifiers.link);
 	wl_list_remove(&keyboard->key.link);
 	wl_list_remove(&keyboard->destroy.link);
 	wl_list_remove(&keyboard->link);
 	free(keyboard);
+
+	if (!server->shutting_down) {
+		ensure_seat_keyboard(server);
+		update_seat_capabilities(server);
+	}
 }
 
 static void server_new_keyboard(struct curve_server *server,
@@ -2226,15 +2333,17 @@ static void server_new_keyboard(struct curve_server *server,
 	keyboard->server = server;
 	keyboard->wlr_keyboard = wlr_keyboard;
 
-	struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	if (ctx) {
-		struct xkb_keymap *keymap = xkb_keymap_new_from_names(
-			ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
-		if (keymap) {
-			wlr_keyboard_set_keymap(wlr_keyboard, keymap);
-			xkb_keymap_unref(keymap);
+	if (!wlr_keyboard->keymap) {
+		struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+		if (ctx) {
+			struct xkb_keymap *keymap = xkb_keymap_new_from_names(
+				ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+			if (keymap) {
+				wlr_keyboard_set_keymap(wlr_keyboard, keymap);
+				xkb_keymap_unref(keymap);
+			}
+			xkb_context_unref(ctx);
 		}
-		xkb_context_unref(ctx);
 	}
 	wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 400);
 
@@ -2245,11 +2354,30 @@ static void server_new_keyboard(struct curve_server *server,
 	keyboard->destroy.notify = keyboard_handle_destroy;
 	wl_signal_add(&device->events.destroy, &keyboard->destroy);
 
+	bool was_empty = wl_list_empty(&server->keyboards);
 	wlr_seat_set_keyboard(server->seat, wlr_keyboard);
 	wl_list_insert(&server->keyboards, &keyboard->link);
-	if (server->locked) {
-		focus_lock_surface_if_any(server);
+	update_seat_capabilities(server);
+	restore_keyboard_focus(server, was_empty);
+}
+
+static void server_new_virtual_keyboard(struct wl_listener *listener, void *data) {
+	struct curve_server *server =
+		wl_container_of(listener, server, new_virtual_keyboard);
+	struct wlr_virtual_keyboard_v1 *vkb = data;
+	server_new_keyboard(server, &vkb->keyboard.base);
+}
+
+static void server_new_virtual_pointer(struct wl_listener *listener, void *data) {
+	struct curve_server *server =
+		wl_container_of(listener, server, new_virtual_pointer);
+	struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
+	struct wlr_input_device *dev = &event->new_pointer->pointer.base;
+	wlr_cursor_attach_input_device(server->cursor, dev);
+	if (event->suggested_output) {
+		wlr_cursor_map_input_to_output(server->cursor, dev, event->suggested_output);
 	}
+	update_seat_capabilities(server);
 }
 
 static void server_new_input(struct wl_listener *listener, void *data) {
@@ -2269,11 +2397,7 @@ static void server_new_input(struct wl_listener *listener, void *data) {
 		break;
 	}
 
-	uint32_t caps = WL_SEAT_CAPABILITY_POINTER;
-	if (!wl_list_empty(&server->keyboards)) {
-		caps |= WL_SEAT_CAPABILITY_KEYBOARD;
-	}
-	wlr_seat_set_capabilities(server->seat, caps);
+	update_seat_capabilities(server);
 }
 
 static void seat_request_cursor(struct wl_listener *listener, void *data) {
@@ -2656,13 +2780,10 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		struct wlr_layer_surface_v1 *wls = wlr_layer_surface_v1_try_from_wlr_surface(ls);
 		if (wls && wls->current.keyboard_interactive !=
 				ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE &&
-				server->focused_layer != wls) {
+				(server->focused_layer != wls ||
+				 server->seat->keyboard_state.focused_surface != ls)) {
 			server->focused_layer = wls;
-			struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
-			if (kb) {
-				wlr_seat_keyboard_notify_enter(server->seat, ls,
-					kb->keycodes, kb->num_keycodes, &kb->modifiers);
-			}
+			seat_focus_surface(server, ls, false);
 		}
 		wlr_seat_pointer_notify_button(server->seat,
 			event->time_msec, event->button, event->state);
@@ -3145,11 +3266,7 @@ static void layer_surface_map(struct wl_listener *listener, void *data) {
 	if (!server->locked && ls->layer_surface->current.keyboard_interactive !=
 			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
 		server->focused_layer = ls->layer_surface;
-		struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
-		if (kb) {
-			wlr_seat_keyboard_notify_enter(server->seat, ls->layer_surface->surface,
-				kb->keycodes, kb->num_keycodes, &kb->modifiers);
-		}
+		seat_focus_surface(server, ls->layer_surface->surface, false);
 	}
 	arrange_layer_surfaces(server, ls->layer_surface->output);
 	process_cursor_motion(server, 0);
@@ -3185,16 +3302,23 @@ static void layer_surface_commit(struct wl_listener *listener, void *data) {
 			if (surf->current.keyboard_interactive !=
 					ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
 				server->focused_layer = surf;
-				struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
-				if (kb) {
-					wlr_seat_keyboard_notify_enter(server->seat, surf->surface,
-						kb->keycodes, kb->num_keycodes, &kb->modifiers);
-				}
+				seat_focus_surface(server, surf->surface, false);
 			} else if (server->focused_layer == surf) {
 				server->focused_layer = NULL;
 				focus_topmost_view(server);
 			}
 		}
+	}
+
+	/* Ensure any mapped EXCLUSIVE layer surface (such as curve-shell popovers)
+	 * immediately regains seat keyboard focus if focus ever drifted across VT/wake. */
+	if (!server->locked && surf->surface && surf->surface->mapped &&
+			surf->current.keyboard_interactive ==
+			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE &&
+			(server->focused_layer != surf ||
+			 server->seat->keyboard_state.focused_surface != surf->surface)) {
+		server->focused_layer = surf;
+		seat_focus_surface(server, surf->surface, false);
 	}
 }
 
@@ -3314,7 +3438,7 @@ static void session_lock_unlock(struct wl_listener *listener, void *data) {
 	server->locked = false;
 	server->cur_lock = NULL;
 	update_lock_and_gamma_overlays(server);
-	focus_topmost_view(server);
+	restore_keyboard_focus(server, true);
 	process_cursor_motion(server, 0);
 }
 
@@ -3604,11 +3728,7 @@ static void xwayland_or_map(struct wl_listener *listener, void *data) {
 			wlr_xwayland_or_surface_wants_focus(xsurface) &&
 			wlr_xwayland_icccm_input_model(xsurface) != WLR_ICCCM_INPUT_MODEL_NONE) {
 		wlr_xwayland_surface_activate(xsurface, true);
-		struct wlr_keyboard *kb = wlr_seat_get_keyboard(or->server->seat);
-		if (kb) {
-			wlr_seat_keyboard_notify_enter(or->server->seat, xsurface->surface,
-				kb->keycodes, kb->num_keycodes, &kb->modifiers);
-		}
+		seat_focus_surface(or->server, xsurface->surface, false);
 	}
 }
 
@@ -3965,6 +4085,7 @@ static void wake_all_outputs(struct curve_server *server, bool schedule_retries)
 	update_wallpaper(server);
 	update_status_bar(server);
 	update_output_manager_config(server);
+	restore_keyboard_focus(server, false);
 
 	if (schedule_retries && server->wake_timer) {
 		server->wake_pass = 0;
@@ -4556,6 +4677,19 @@ int main(int argc, char *argv[]) {
 	server.request_set_selection.notify = seat_request_set_selection;
 	wl_signal_add(&server.seat->events.request_set_selection, &server.request_set_selection);
 
+	server.virtual_kbd_mgr = wlr_virtual_keyboard_manager_v1_create(server.wl_display);
+	if (server.virtual_kbd_mgr) {
+		server.new_virtual_keyboard.notify = server_new_virtual_keyboard;
+		wl_signal_add(&server.virtual_kbd_mgr->events.new_virtual_keyboard,
+			&server.new_virtual_keyboard);
+	}
+	server.virtual_ptr_mgr = wlr_virtual_pointer_manager_v1_create(server.wl_display);
+	if (server.virtual_ptr_mgr) {
+		server.new_virtual_pointer.notify = server_new_virtual_pointer;
+		wl_signal_add(&server.virtual_ptr_mgr->events.new_virtual_pointer,
+			&server.new_virtual_pointer);
+	}
+
 	/* Timers, IPC server, and POSIX signals */
 	server.telemetry_timer = wl_event_loop_add_timer(
 		server.event_loop, telemetry_timer_callback, &server);
@@ -4622,7 +4756,7 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-	wlr_log(WLR_INFO, "curvewm 0.2.3 running on WAYLAND_DISPLAY=%s (ipc=%s)",
+	wlr_log(WLR_INFO, "curvewm 0.2.4 running on WAYLAND_DISPLAY=%s (ipc=%s)",
 		socket, server.ipc_sock_path);
 	wl_display_run(server.wl_display);
 	server.shutting_down = true;
@@ -4651,6 +4785,8 @@ int main(int argc, char *argv[]) {
 	if (server.session) wl_list_remove(&server.session_active.link);
 	if (server.gamma_control_mgr) wl_list_remove(&server.gamma_control_set_gamma.link);
 	if (server.session_lock_mgr) wl_list_remove(&server.new_session_lock.link);
+	if (server.virtual_kbd_mgr) wl_list_remove(&server.new_virtual_keyboard.link);
+	if (server.virtual_ptr_mgr) wl_list_remove(&server.new_virtual_pointer.link);
 	if (server.output_power_mgr) wl_list_remove(&server.output_power_set_mode.link);
 	if (server.output_mgr) {
 		wl_list_remove(&server.output_mgr_apply.link);

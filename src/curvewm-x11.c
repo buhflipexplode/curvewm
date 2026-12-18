@@ -325,6 +325,7 @@ static void set_layout_mode(struct x11_wm *wm, enum curve_layout_mode mode);
 static void toggle_maximize(struct x11_wm *wm, struct x11_client *c);
 static void set_fullscreen(struct x11_wm *wm, struct x11_client *c, bool fs);
 static void set_minimized(struct x11_wm *wm, struct x11_client *c, bool min);
+static void setup_key_grabs(struct x11_wm *wm);
 
 /* ---------- Pixel upload helper ---------- */
 
@@ -1459,9 +1460,18 @@ static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 		ipc_send_str(cfd, "OK\n");
 	} else if (strcmp(tok[0], "wake-outputs") == 0) {
 		refresh_x11_outputs(wm);
+		if (wm->keysyms) xcb_key_symbols_free(wm->keysyms);
+		wm->keysyms = xcb_key_symbols_alloc(wm->conn);
+		setup_key_grabs(wm);
+		curve_x11_apply_window_cursor(wm->conn, wm->root, wm->cursor);
 		apply_x11_brightness(wm);
 		update_wallpaper(wm);
 		arrange_workspace(wm);
+		if (wm->focused && client_is_visible(wm, wm->focused)) {
+			focus_client(wm, wm->focused);
+		} else {
+			focus_first_visible(wm);
+		}
 		ipc_send_str(cfd, "OK\n");
 	} else if (strcmp(tok[0], "scrim") == 0 && ntok >= 2) {
 		int v = atoi(tok[1]);
@@ -1705,6 +1715,8 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	/* Ctrl+K command palette */
 	if ((mods & XCB_MOD_MASK_CONTROL) && !(mods & (XCB_MOD_MASK_1 | XCB_MOD_MASK_SHIFT)) &&
 			(sym == XKB_KEY_k || sym == XKB_KEY_K)) {
+		xcb_ungrab_keyboard(wm->conn, XCB_CURRENT_TIME);
+		xcb_flush(wm->conn);
 		curve_shell_notify_hide();
 		spawn_palette();
 		return;
@@ -1760,15 +1772,21 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 	case XKB_KEY_space:
 	case XKB_KEY_d:
 	case XKB_KEY_D:
+		xcb_ungrab_keyboard(wm->conn, XCB_CURRENT_TIME);
+		xcb_flush(wm->conn);
 		curve_shell_notify_hide();
 		spawn_palette();
 		break;
 	case XKB_KEY_m:
 	case XKB_KEY_M:
+		xcb_ungrab_keyboard(wm->conn, XCB_CURRENT_TIME);
+		xcb_flush(wm->conn);
 		spawn_shell_view("--app-menu");
 		break;
 	case XKB_KEY_s:
 	case XKB_KEY_S:
+		xcb_ungrab_keyboard(wm->conn, XCB_CURRENT_TIME);
+		xcb_flush(wm->conn);
 		spawn_shell_view("--quick-settings");
 		break;
 	case XKB_KEY_t:
