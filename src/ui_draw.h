@@ -51,6 +51,11 @@
 #define PEBBLE_GPU             "\xee\x82\xa2" /* U+E0A2 */
 #define PEBBLE_DISK            "\xee\x82\xa3" /* U+E0A3 */
 #define PEBBLE_CLOCK           "\xee\x83\x84" /* U+E0C4 */
+#define PEBBLE_BELL            "\xee\x83\x80" /* U+E0C0 */
+#define PEBBLE_BELL_OFF        "\xee\x83\x82" /* U+E0C2 */
+#define PEBBLE_CHEVRON_LEFT    "\xee\x84\x82" /* U+E102 */
+#define PEBBLE_CHEVRON_RIGHT   "\xee\x84\x83" /* U+E103 */
+#define PEBBLE_CHECK           "\xee\x84\x8d" /* U+E10D */
 #define PEBBLE_CALENDAR        "\xee\x83\x87" /* U+E0C7 */
 #define PEBBLE_TERMINAL        "\xee\x84\xb0" /* U+E130 */
 #define PEBBLE_APP_BROWSER     "\xee\x84\xb1" /* U+E131 */

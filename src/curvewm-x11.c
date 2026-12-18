@@ -12,12 +12,17 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "app_tray.h"
 #include "bar_render.h"
 #include "ipc_proto.h"
 #include "layout.h"
+#include "mpris_dbus.h"
+#include "notif_state.h"
 #include "sys_telemetry.h"
+#include "tray_menu.h"
 #include "ui_draw.h"
 #include "x11_cursor.h"
+#include "xembed_tray.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -144,6 +149,17 @@ struct x11_wm {
 	struct curve_telemetry telemetry;
 	char last_clock_key[32];
 
+	/* Native MPRIS, SNI/AppIndicator/XEmbed tray, notifications, and tray menu */
+	struct mpris *mpris;
+	struct app_tray *app_tray;
+	struct xembed_tray *xembed;
+	struct notif_watch notif;
+
+	struct tray_menu *active_menu;
+	xcb_window_t menu_win;
+	int menu_anchor_x, menu_anchor_y;
+	int menu_x, menu_y, menu_w, menu_h;
+
 	/* UNIX IPC server */
 	int ipc_fd;
 	char ipc_sock_path[256];
@@ -239,10 +255,22 @@ static void spawn_palette(void) {
 	spawn_command(resolve_x11_menu());
 }
 
-static void spawn_shell_view(const char *flag) {
+static const char *resolve_shell_bin(void) {
+	const char *env = getenv("CURVE_SHELL_BIN");
+	if (env && *env && access(env, X_OK) == 0) {
+		return env;
+	}
 	if (access("/usr/bin/curve-shell", X_OK) == 0) {
-		char cmd[128];
-		snprintf(cmd, sizeof(cmd), "/usr/bin/curve-shell %s", flag);
+		return "/usr/bin/curve-shell";
+	}
+	return NULL;
+}
+
+static void spawn_shell_view(const char *flag) {
+	const char *bin = resolve_shell_bin();
+	if (bin) {
+		char cmd[256];
+		snprintf(cmd, sizeof(cmd), "%s %s", bin, flag);
 		spawn_command(cmd);
 		return;
 	}
@@ -598,6 +626,159 @@ static void update_wallpaper(struct x11_wm *wm) {
 	}
 }
 
+/* ---------- Post-Wake Cursor Reload ---------- */
+
+static void reload_x11_cursor(struct x11_wm *wm) {
+	if (!wm || !wm->conn) return;
+	xcb_cursor_t fresh = curve_x11_load_left_ptr_cursor(wm->conn, wm->root);
+	if (fresh != XCB_NONE) {
+		if (wm->cursor != XCB_NONE) {
+			xcb_free_cursor(wm->conn, wm->cursor);
+		}
+		wm->cursor = fresh;
+	}
+	if (wm->cursor != XCB_NONE) {
+		curve_x11_apply_window_cursor(wm->conn, wm->root, wm->cursor);
+		for (int i = 0; i < wm->output_count; i++) {
+			if (wm->bar_wins[i] != XCB_NONE) {
+				curve_x11_apply_window_cursor(wm->conn, wm->bar_wins[i], wm->cursor);
+			}
+		}
+	}
+	curve_x11_publish_cursor_resources(wm->conn, wm->root);
+	xcb_flush(wm->conn);
+}
+
+/* ---------- Native Tray Context Menu Popup (X11) ---------- */
+
+static void tray_badge_from_strings(const char *title, const char *id, char out[8]) {
+	const char *src = (title && *title) ? title : ((id && *id) ? id : "?");
+	for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+		if (isalnum(*p)) {
+			out[0] = (char)toupper(*p);
+			out[1] = '\0';
+			return;
+		}
+	}
+	out[0] = '?';
+	out[1] = '\0';
+}
+
+static void close_tray_menu(struct x11_wm *wm) {
+	if (!wm) return;
+	if (wm->menu_win != XCB_NONE) {
+		xcb_ungrab_pointer(wm->conn, XCB_CURRENT_TIME);
+		xcb_ungrab_keyboard(wm->conn, XCB_CURRENT_TIME);
+		xcb_destroy_window(wm->conn, wm->menu_win);
+		wm->menu_win = XCB_NONE;
+		xcb_flush(wm->conn);
+	}
+	if (wm->active_menu) {
+		struct tray_menu *m = wm->active_menu;
+		wm->active_menu = NULL;
+		if (wm->app_tray) app_tray_menu_close(wm->app_tray, m);
+	}
+	wm->menu_w = 0;
+	wm->menu_h = 0;
+}
+
+static void render_tray_menu(struct x11_wm *wm) {
+	if (!wm || !wm->active_menu) return;
+	int w = 0, h = 0;
+	tray_menu_measure(wm->active_menu, &wm->fonts, &w, &h);
+	if (w <= 0 || h <= 0) return;
+
+	int out_idx = output_index_at(wm, wm->menu_anchor_x, wm->menu_anchor_y);
+	const struct curve_output_info *o = &wm->outputs[out_idx];
+	int x = wm->menu_anchor_x;
+	int y = wm->menu_anchor_y;
+	int min_y = o->y + CURVE_BAR_HEIGHT + 4;
+	if (y < min_y) y = min_y;
+	if (x + w > o->x + o->w - 8) x = o->x + o->w - 8 - w;
+	if (x < o->x + 8) x = o->x + 8;
+	if (y + h > o->y + o->h - 8) y = o->y + o->h - 8 - h;
+	if (y < o->y + 4) y = o->y + 4;
+
+	wm->menu_x = x;
+	wm->menu_y = y;
+	wm->menu_w = w;
+	wm->menu_h = h;
+
+	if (wm->menu_win == XCB_NONE) {
+		wm->menu_win = xcb_generate_id(wm->conn);
+		const struct curve_palette *pal = curve_palette_get(wm->theme);
+		uint32_t vals[3] = {
+			pal->bg_window & 0x00ffffffu,
+			1,
+			XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |
+			XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW |
+			XCB_EVENT_MASK_KEY_PRESS
+		};
+		xcb_create_window(wm->conn, wm->depth, wm->menu_win, wm->root,
+			(int16_t)x, (int16_t)y, (uint16_t)w, (uint16_t)h, 0,
+			XCB_WINDOW_CLASS_INPUT_OUTPUT, wm->screen->root_visual,
+			XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK, vals);
+		curve_x11_apply_window_cursor(wm->conn, wm->menu_win, wm->cursor);
+		xcb_map_window(wm->conn, wm->menu_win);
+		uint32_t raise_val = XCB_STACK_MODE_ABOVE;
+		xcb_configure_window(wm->conn, wm->menu_win, XCB_CONFIG_WINDOW_STACK_MODE, &raise_val);
+		xcb_grab_pointer(wm->conn, 1, wm->menu_win,
+			XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_POINTER_MOTION,
+			XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
+			XCB_NONE, wm->cursor, XCB_CURRENT_TIME);
+		xcb_grab_keyboard(wm->conn, 1, wm->menu_win, XCB_CURRENT_TIME,
+			XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+	} else {
+		uint32_t cfg[5] = {
+			(uint32_t)(int32_t)x, (uint32_t)(int32_t)y,
+			(uint32_t)w, (uint32_t)h, XCB_STACK_MODE_ABOVE
+		};
+		xcb_configure_window(wm->conn, wm->menu_win,
+			XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+			XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
+			XCB_CONFIG_WINDOW_STACK_MODE, cfg);
+	}
+
+	uint32_t *pixels = calloc((size_t)w * (size_t)h, 4);
+	if (pixels) {
+		tray_menu_render(wm->active_menu, &wm->fonts, wm->theme, pixels, w, h);
+		upload_argb_strips(wm->conn, wm->menu_win, wm->bar_gc, wm->depth, w, h, pixels);
+		free(pixels);
+	}
+	xcb_flush(wm->conn);
+}
+
+static void on_tray_menu_open(void *data, struct tray_menu *menu, int x, int y) {
+	struct x11_wm *wm = data;
+	if (!wm || !menu) return;
+	curve_shell_notify_hide();
+	if (wm->menu_win != XCB_NONE) {
+		xcb_ungrab_pointer(wm->conn, XCB_CURRENT_TIME);
+		xcb_ungrab_keyboard(wm->conn, XCB_CURRENT_TIME);
+		xcb_destroy_window(wm->conn, wm->menu_win);
+		wm->menu_win = XCB_NONE;
+	}
+	wm->active_menu = menu;
+	wm->menu_anchor_x = x;
+	wm->menu_anchor_y = y;
+	render_tray_menu(wm);
+}
+
+static void on_mpris_change(void *data) {
+	struct x11_wm *wm = data;
+	if (wm && wm->running) draw_bar(wm);
+}
+
+static void on_tray_change(void *data) {
+	struct x11_wm *wm = data;
+	if (wm && wm->running) draw_bar(wm);
+}
+
+static void on_xembed_change(void *data) {
+	struct x11_wm *wm = data;
+	if (wm && wm->running) draw_bar(wm);
+}
+
 /* ---------- Top Status Bar Rendering ---------- */
 
 static uint32_t compute_ws_occupied(const struct x11_wm *wm) {
@@ -624,6 +805,32 @@ static void format_clock_key(char *buf, size_t len) {
 static void draw_bar(struct x11_wm *wm) {
 	format_clock_key(wm->last_clock_key, sizeof(wm->last_clock_key));
 
+	struct mpris_now_playing np;
+	memset(&np, 0, sizeof(np));
+	bool has_media = wm->mpris && mpris_get_now_playing(wm->mpris, &np);
+
+	struct curve_tray_slot slots[CURVE_BAR_MAX_TRAY];
+	int n_slots = 0;
+	int n_sni = wm->app_tray ? app_tray_count(wm->app_tray) : 0;
+	for (int i = 0; i < n_sni && n_slots < CURVE_BAR_MAX_TRAY; i++) {
+		struct app_tray_item_view v;
+		if (!app_tray_item(wm->app_tray, i, &v)) continue;
+		struct curve_tray_slot *s = &slots[n_slots++];
+		memset(s, 0, sizeof(*s));
+		s->argb = v.icon;
+		s->w = v.icon_w;
+		s->h = v.icon_h;
+		s->native = false;
+		s->attention = (v.status == APP_TRAY_ATTENTION);
+		tray_badge_from_strings(v.title, v.id, s->badge);
+	}
+	int n_xembed = wm->xembed ? xembed_tray_count(wm->xembed) : 0;
+	for (int i = 0; i < n_xembed && n_slots < CURVE_BAR_MAX_TRAY; i++) {
+		struct curve_tray_slot *s = &slots[n_slots++];
+		memset(s, 0, sizeof(*s));
+		s->native = true;
+	}
+
 	struct curve_bar_state st;
 	memset(&st, 0, sizeof(st));
 	st.is_wayland = false;
@@ -636,7 +843,21 @@ static void draw_bar(struct x11_wm *wm) {
 	st.focused_app = st.has_focused ? wm->focused->app_id : NULL;
 	st.focused_title = st.has_focused ? wm->focused->title : NULL;
 	st.telemetry = &wm->telemetry.data;
+	st.media_visible = has_media;
+	st.media_artist = has_media ? np.artist : NULL;
+	st.media_title = has_media ? np.title : NULL;
+	st.notif_enabled = true;
+	st.notif_unread = wm->notif.cur.unread;
+	st.notif_dnd = wm->notif.cur.dnd;
+	st.tray = slots;
+	st.tray_count = n_slots;
 
+	int xembed_out = -1;
+	if (wm->active_output >= 0 && wm->active_output < wm->output_count &&
+			wm->bar_wins[wm->active_output] != XCB_NONE &&
+			bar_is_visible_on(wm, wm->active_output)) {
+		xembed_out = wm->active_output;
+	}
 	for (int m = 0; m < wm->output_count; m++) {
 		xcb_window_t bwin = wm->bar_wins[m];
 		if (bwin == XCB_NONE) continue;
@@ -645,6 +866,7 @@ static void draw_bar(struct x11_wm *wm) {
 			memset(&wm->bar_hits[m], 0, sizeof(wm->bar_hits[m]));
 			continue;
 		}
+		if (xembed_out < 0) xembed_out = m;
 		xcb_map_window(wm->conn, bwin);
 		int w = wm->outputs[m].w;
 		int h = CURVE_BAR_HEIGHT;
@@ -655,6 +877,23 @@ static void draw_bar(struct x11_wm *wm) {
 		bar_render(pixels, w, h, &wm->fonts, &st, &wm->bar_hits[m]);
 		upload_argb_strips(wm->conn, bwin, wm->bar_gc, wm->depth, w, h, pixels);
 		free(pixels);
+	}
+	if (wm->xembed && n_xembed > 0) {
+		if (xembed_out >= 0) {
+			xcb_window_t bwin = wm->bar_wins[xembed_out];
+			const struct curve_bar_hitboxes *hb = &wm->bar_hits[xembed_out];
+			for (int j = 0; j < n_xembed; j++) {
+				int slot = n_sni + j;
+				if (slot < hb->tray_slot_count && slot < CURVE_BAR_MAX_TRAY) {
+					struct curve_rect r = hb->tray_slots[slot];
+					int ix = r.x + (r.w - CURVE_TRAY_ICON) / 2;
+					int iy = r.y + (r.h - CURVE_TRAY_ICON) / 2;
+					xembed_tray_place(wm->xembed, j, bwin, ix, iy, CURVE_TRAY_ICON);
+				}
+			}
+		} else {
+			xembed_tray_hide_all(wm->xembed);
+		}
 	}
 	xcb_flush(wm->conn);
 }
@@ -1056,7 +1295,8 @@ static void set_minimized(struct x11_wm *wm, struct x11_client *c, bool min) {
 }
 
 static void manage_window(struct x11_wm *wm, xcb_window_t win) {
-	if (find_bar_win_output(wm, win) >= 0 || find_client_by_win(wm, win)) return;
+	if (win == wm->menu_win || find_bar_win_output(wm, win) >= 0 || find_client_by_win(wm, win)) return;
+	if (wm->xembed && xembed_tray_owns_window(wm->xembed, win)) return;
 
 	xcb_get_window_attributes_cookie_t ac = xcb_get_window_attributes(wm->conn, win);
 	xcb_get_window_attributes_reply_t *ar = xcb_get_window_attributes_reply(wm->conn, ac, NULL);
@@ -1463,16 +1703,60 @@ static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 		if (wm->keysyms) xcb_key_symbols_free(wm->keysyms);
 		wm->keysyms = xcb_key_symbols_alloc(wm->conn);
 		setup_key_grabs(wm);
-		curve_x11_apply_window_cursor(wm->conn, wm->root, wm->cursor);
+		reload_x11_cursor(wm);
 		apply_x11_brightness(wm);
 		update_wallpaper(wm);
 		arrange_workspace(wm);
+		draw_bar(wm);
 		if (wm->focused && client_is_visible(wm, wm->focused)) {
 			focus_client(wm, wm->focused);
 		} else {
 			focus_first_visible(wm);
 		}
 		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "notif-changed") == 0) {
+		if (notif_watch_refresh(&wm->notif)) {
+			draw_bar(wm);
+		}
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "bar-info") == 0) {
+		struct mpris_now_playing np;
+		memset(&np, 0, sizeof(np));
+		bool has_media = wm->mpris && mpris_get_now_playing(wm->mpris, &np);
+		int n_sni = wm->app_tray ? app_tray_count(wm->app_tray) : 0;
+		int n_xembed = wm->xembed ? xembed_tray_count(wm->xembed) : 0;
+		int ao = (wm->active_output >= 0 && wm->active_output < wm->output_count)
+			? wm->active_output : 0;
+		struct curve_bar_hitboxes hb = wm->bar_hits[ao];
+		char resp[1536];
+		snprintf(resp, sizeof(resp),
+			"mpris_visible=%d\n"
+			"mpris_bus=%s\n"
+			"mpris_artist=%s\n"
+			"mpris_title=%s\n"
+			"sni_count=%d\n"
+			"xembed_count=%d\n"
+			"tray_count=%d\n"
+			"notif_unread=%d\n"
+			"notif_dnd=%d\n"
+			"notif_total=%d\n"
+			"menu_open=%d\n"
+			"rect_window=%d,%d,%d,%d\n"
+			"rect_notif=%d,%d,%d,%d\n"
+			"rect_media=%d,%d,%d,%d\n"
+			"rect_tray=%d,%d,%d,%d\n"
+			"rect_systray=%d,%d,%d,%d\n"
+			"END\n",
+			has_media ? 1 : 0, np.bus_name, np.artist, np.title,
+			n_sni, n_xembed, n_sni + n_xembed,
+			wm->notif.cur.unread, wm->notif.cur.dnd ? 1 : 0, wm->notif.cur.total,
+			wm->active_menu ? 1 : 0,
+			hb.window_menu.x, hb.window_menu.y, hb.window_menu.w, hb.window_menu.h,
+			hb.notif.x, hb.notif.y, hb.notif.w, hb.notif.h,
+			hb.media_pill.x, hb.media_pill.y, hb.media_pill.w, hb.media_pill.h,
+			hb.app_tray.x, hb.app_tray.y, hb.app_tray.w, hb.app_tray.h,
+			hb.quick_settings.x, hb.quick_settings.y, hb.quick_settings.w, hb.quick_settings.h);
+		ipc_send_str(cfd, resp);
 	} else if (strcmp(tok[0], "scrim") == 0 && ntok >= 2) {
 		int v = atoi(tok[1]);
 		if (v < 0) v = 0;
@@ -1491,11 +1775,16 @@ static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 			close(cfd);
 			return;
 		}
+		if (wm->xembed) {
+			xembed_tray_set_bg(wm->xembed,
+				curve_palette_get(wm->theme)->bg_surface & 0x00ffffffu);
+		}
 		update_wallpaper(wm);
 		for (struct x11_client *c = wm->clients; c; c = c->next) {
 			apply_client_border(wm, c);
 		}
 		draw_bar(wm);
+		if (wm->active_menu) render_tray_menu(wm);
 		ipc_notify_subscribers(wm);
 		ipc_send_str(cfd, "OK\n");
 	} else {
@@ -1693,15 +1982,47 @@ static void handle_key_press(struct x11_wm *wm, xcb_key_press_event_t *ev) {
 		: XCB_NO_SYMBOL;
 	if (sym == XCB_NO_SYMBOL) sym = fallback_evdev_keysym(ev->detail);
 
+	if (wm->active_menu) {
+		if (sym == XKB_KEY_Escape) {
+			close_tray_menu(wm);
+			return;
+		} else if (sym == XKB_KEY_Down || sym == XKB_KEY_Up) {
+			int n = tray_menu_row_count(wm->active_menu);
+			if (n > 0) {
+				int cur = wm->active_menu->hover;
+				if (cur < 0 || cur >= n) cur = (sym == XKB_KEY_Down) ? 0 : (n - 1);
+				else cur = (cur + (sym == XKB_KEY_Down ? 1 : n - 1)) % n;
+				wm->active_menu->hover = cur;
+				render_tray_menu(wm);
+			}
+			return;
+		} else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+			int res = tray_menu_activate_row(wm->active_menu, wm->active_menu->hover);
+			if (res >= 0) {
+				if (wm->app_tray) app_tray_menu_clicked(wm->app_tray, wm->active_menu, res);
+				close_tray_menu(wm);
+			} else if (res == -1) {
+				render_tray_menu(wm);
+			}
+			return;
+		}
+	}
+
 	switch (sym) {
 	case XKB_KEY_XF86AudioRaiseVolume: spawn_hotkey("vol-up"); return;
 	case XKB_KEY_XF86AudioLowerVolume: spawn_hotkey("vol-down"); return;
 	case XKB_KEY_XF86AudioMute:        spawn_hotkey("vol-mute"); return;
 	case XKB_KEY_XF86AudioMicMute:     spawn_hotkey("mic-mute"); return;
 	case XKB_KEY_XF86AudioPlay:
-	case XKB_KEY_XF86AudioPause:       spawn_hotkey("media-play-pause"); return;
-	case XKB_KEY_XF86AudioNext:        spawn_hotkey("media-next"); return;
-	case XKB_KEY_XF86AudioPrev:        spawn_hotkey("media-prev"); return;
+	case XKB_KEY_XF86AudioPause:
+		if (!wm->mpris || !mpris_play_pause(wm->mpris)) spawn_hotkey("media-play-pause");
+		return;
+	case XKB_KEY_XF86AudioNext:
+		if (!wm->mpris || !mpris_next(wm->mpris)) spawn_hotkey("media-next");
+		return;
+	case XKB_KEY_XF86AudioPrev:
+		if (!wm->mpris || !mpris_previous(wm->mpris)) spawn_hotkey("media-prev");
+		return;
 	case XKB_KEY_XF86MonBrightnessUp:  spawn_hotkey("bright-up"); return;
 	case XKB_KEY_XF86MonBrightnessDown:spawn_hotkey("bright-down"); return;
 	case XKB_KEY_Print:
@@ -1847,8 +2168,8 @@ static void handle_bar_button(struct x11_wm *wm, int out_idx, xcb_button_press_e
 	set_active_output_idx(wm, out_idx);
 	ipc_notify_subscribers(wm);
 
-	int ws = 0;
-	enum curve_bar_hit hit = bar_hit_test(&wm->bar_hits[out_idx], ev->event_x, ev->event_y, &ws);
+	int idx = 0;
+	enum curve_bar_hit hit = bar_hit_test(&wm->bar_hits[out_idx], ev->event_x, ev->event_y, &idx);
 	/* Scroll wheel on workspace strip (buttons 4/5) */
 	if ((ev->detail == 4 || ev->detail == 5) &&
 			(hit == BAR_HIT_WS_DOT || hit == BAR_HIT_WS_STRIP)) {
@@ -1859,16 +2180,55 @@ static void handle_bar_button(struct x11_wm *wm, int out_idx, xcb_button_press_e
 		}
 		return;
 	}
+	if (hit == BAR_HIT_NOTIFICATIONS) {
+		if (ev->detail == 1) {
+			char args[96];
+			snprintf(args, sizeof(args), "--toggle notifications --anchor-x %d",
+				wm->bar_hits[out_idx].notif.x);
+			spawn_shell_view(args);
+		} else if (ev->detail == 3) {
+			if (resolve_shell_bin()) {
+				spawn_shell_view("--notif-dnd-toggle");
+			} else if (notif_state_toggle_dnd_file(wm->notif.path) &&
+					notif_watch_refresh(&wm->notif)) {
+				draw_bar(wm);
+			}
+		}
+		return;
+	}
+	if (hit == BAR_HIT_APP_TRAY) {
+		close_tray_menu(wm);
+		int n_sni = wm->app_tray ? app_tray_count(wm->app_tray) : 0;
+		if (idx >= 0 && idx < n_sni) {
+			if (ev->detail == 1) app_tray_activate(wm->app_tray, idx, ev->root_x, ev->root_y);
+			else if (ev->detail == 2) app_tray_secondary_activate(wm->app_tray, idx, ev->root_x, ev->root_y);
+			else if (ev->detail == 3) app_tray_context_menu(wm->app_tray, idx, ev->root_x, ev->root_y);
+			else if (ev->detail == 4) app_tray_scroll(wm->app_tray, idx, 1, true);
+			else if (ev->detail == 5) app_tray_scroll(wm->app_tray, idx, -1, true);
+			else if (ev->detail == 6) app_tray_scroll(wm->app_tray, idx, -1, false);
+			else if (ev->detail == 7) app_tray_scroll(wm->app_tray, idx, 1, false);
+		}
+		return;
+	}
 	if (ev->detail != 1) return;
 
 	switch (hit) {
 	case BAR_HIT_APP_MENU:      spawn_shell_view("--app-menu"); break;
-	case BAR_HIT_WS_DOT:        if (ws >= 1) switch_workspace(wm, ws); break;
+	case BAR_HIT_WS_DOT:        if (idx >= 1) switch_workspace(wm, idx); break;
 	case BAR_HIT_WINDOW_MENU:   spawn_shell_view("--window-menu"); break;
 	case BAR_HIT_CLOCK:         spawn_shell_view("--calendar"); break;
-	case BAR_HIT_MEDIA_PREV:    curve_shell_notify_hide(); spawn_hotkey("media-prev"); break;
-	case BAR_HIT_MEDIA_TOGGLE:  curve_shell_notify_hide(); spawn_hotkey("media-play-pause"); break;
-	case BAR_HIT_MEDIA_NEXT:    curve_shell_notify_hide(); spawn_hotkey("media-next"); break;
+	case BAR_HIT_MEDIA_PREV:
+		curve_shell_notify_hide();
+		if (!wm->mpris || !mpris_previous(wm->mpris)) spawn_hotkey("media-prev");
+		break;
+	case BAR_HIT_MEDIA_TOGGLE:
+		curve_shell_notify_hide();
+		if (!wm->mpris || !mpris_play_pause(wm->mpris)) spawn_hotkey("media-play-pause");
+		break;
+	case BAR_HIT_MEDIA_NEXT:
+		curve_shell_notify_hide();
+		if (!wm->mpris || !mpris_next(wm->mpris)) spawn_hotkey("media-next");
+		break;
 	case BAR_HIT_TELEMETRY:
 		curve_shell_notify_hide();
 		spawn_command("if command -v btop >/dev/null 2>&1; then st -e btop; else st -e htop; fi");
@@ -1908,6 +2268,26 @@ static void begin_x11_drag(struct x11_wm *wm, struct x11_client *c,
 }
 
 static void handle_button_press(struct x11_wm *wm, xcb_button_press_event_t *ev) {
+	if (wm->active_menu && wm->menu_win != XCB_NONE) {
+		int rx = ev->root_x - wm->menu_x;
+		int ry = ev->root_y - wm->menu_y;
+		if (rx >= 0 && rx < wm->menu_w && ry >= 0 && ry < wm->menu_h) {
+			if (ev->detail == 1) {
+				int row = tray_menu_hit(wm->active_menu, &wm->fonts, rx, ry);
+				int res = tray_menu_activate_row(wm->active_menu, row);
+				if (res >= 0) {
+					if (wm->app_tray) app_tray_menu_clicked(wm->app_tray, wm->active_menu, res);
+					close_tray_menu(wm);
+				} else if (res == -1) {
+					render_tray_menu(wm);
+				}
+			}
+		} else {
+			close_tray_menu(wm);
+		}
+		return;
+	}
+
 	/* Any click on top bar, client window, or root desktop collapses curve-shell's radial dock */
 	curve_shell_notify_collapse_dock();
 
@@ -1935,6 +2315,19 @@ static void handle_button_press(struct x11_wm *wm, xcb_button_press_event_t *ev)
 }
 
 static void handle_motion(struct x11_wm *wm, xcb_motion_notify_event_t *ev) {
+	if (wm->active_menu && wm->menu_win != XCB_NONE) {
+		int rx = ev->root_x - wm->menu_x;
+		int ry = ev->root_y - wm->menu_y;
+		int row = -1;
+		if (rx >= 0 && rx < wm->menu_w && ry >= 0 && ry < wm->menu_h) {
+			row = tray_menu_hit(wm->active_menu, &wm->fonts, rx, ry);
+		}
+		if (row != wm->active_menu->hover) {
+			wm->active_menu->hover = row;
+			render_tray_menu(wm);
+		}
+		return;
+	}
 	if (wm->drag != DRAG_NONE && wm->drag_client) {
 		struct x11_client *c = wm->drag_client;
 		int dx = ev->root_x - wm->drag_start_x;
@@ -2148,6 +2541,17 @@ int main(int argc, char *argv[]) {
 	wm.keysyms = xcb_key_symbols_alloc(wm.conn);
 	setup_key_grabs(&wm);
 
+	notif_watch_init(&wm.notif);
+	wm.mpris = mpris_create(on_mpris_change, &wm);
+	struct app_tray_callbacks tray_cb = {
+		.on_change = on_tray_change,
+		.on_menu = on_tray_menu_open,
+		.data = &wm,
+	};
+	wm.app_tray = app_tray_create(&tray_cb);
+	wm.xembed = xembed_tray_create(wm.conn, screen_num, XEMBED_MODE_NATIVE,
+		pal->bg_surface & 0x00ffffffu, on_xembed_change, &wm);
+
 	ipc_server_init(&wm);
 	update_wallpaper(&wm);
 	draw_bar(&wm);
@@ -2165,13 +2569,19 @@ int main(int argc, char *argv[]) {
 
 		xcb_generic_event_t *ev;
 		while ((ev = xcb_poll_for_event(wm.conn)) != NULL) {
+			if (wm.xembed && xembed_tray_handle_event(wm.xembed, ev)) {
+				free(ev);
+				continue;
+			}
 			uint8_t type = ev->response_type & ~0x80;
 			if (wm.has_randr && (type == wm.randr_ev_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY ||
 					type == wm.randr_ev_base + XCB_RANDR_NOTIFY)) {
 				refresh_x11_outputs(&wm);
+				reload_x11_cursor(&wm);
 				apply_x11_brightness(&wm);
 				update_wallpaper(&wm);
 				arrange_workspace(&wm);
+				draw_bar(&wm);
 				free(ev);
 				continue;
 			}
@@ -2190,8 +2600,10 @@ int main(int argc, char *argv[]) {
 					wm.screen_w = ce->width;
 					wm.screen_h = ce->height;
 					refresh_x11_outputs(&wm);
+					reload_x11_cursor(&wm);
 					update_wallpaper(&wm);
 					arrange_workspace(&wm);
+					draw_bar(&wm);
 				}
 				break;
 			}
@@ -2246,8 +2658,18 @@ int main(int argc, char *argv[]) {
 			}
 			case XCB_EXPOSE: {
 				xcb_expose_event_t *ee = (xcb_expose_event_t *)ev;
-				if (find_bar_win_output(&wm, ee->window) >= 0) {
+				if (wm.active_menu && ee->window == wm.menu_win) {
+					render_tray_menu(&wm);
+				} else if (find_bar_win_output(&wm, ee->window) >= 0) {
 					draw_bar(&wm);
+				}
+				break;
+			}
+			case XCB_LEAVE_NOTIFY: {
+				xcb_leave_notify_event_t *le = (xcb_leave_notify_event_t *)ev;
+				if (wm.active_menu && le->event == wm.menu_win && wm.active_menu->hover != -1) {
+					wm.active_menu->hover = -1;
+					render_tray_menu(&wm);
 				}
 				break;
 			}
@@ -2257,7 +2679,7 @@ int main(int argc, char *argv[]) {
 			free(ev);
 		}
 
-		struct pollfd pfds[3 + MAX_IPC_SUBS];
+		struct pollfd pfds[6 + MAX_IPC_SUBS];
 		int nfds = 0;
 		pfds[nfds++] = (struct pollfd){ .fd = xfd, .events = POLLIN };
 		int ipc_idx = -1;
@@ -2269,6 +2691,24 @@ int main(int argc, char *argv[]) {
 		if (wm.telemetry.helper_fd >= 0) {
 			helper_idx = nfds;
 			pfds[nfds++] = (struct pollfd){ .fd = wm.telemetry.helper_fd, .events = POLLIN };
+		}
+		int mpris_idx = -1;
+		int mpris_fd = wm.mpris ? mpris_get_fd(wm.mpris) : -1;
+		if (mpris_fd >= 0) {
+			mpris_idx = nfds;
+			pfds[nfds++] = (struct pollfd){ .fd = mpris_fd, .events = POLLIN };
+		}
+		int tray_idx = -1;
+		int tray_fd = wm.app_tray ? app_tray_get_fd(wm.app_tray) : -1;
+		if (tray_fd >= 0) {
+			tray_idx = nfds;
+			pfds[nfds++] = (struct pollfd){ .fd = tray_fd, .events = POLLIN };
+		}
+		int notif_idx = -1;
+		int notif_fd = notif_watch_fd(&wm.notif);
+		if (notif_fd >= 0) {
+			notif_idx = nfds;
+			pfds[nfds++] = (struct pollfd){ .fd = notif_fd, .events = POLLIN };
 		}
 		int sub_map[MAX_IPC_SUBS];
 		int nsub_poll = 0;
@@ -2298,6 +2738,17 @@ int main(int argc, char *argv[]) {
 					draw_bar(&wm);
 				}
 			}
+			if (mpris_idx >= 0 && (pfds[mpris_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+				mpris_dispatch(wm.mpris);
+			}
+			if (tray_idx >= 0 && (pfds[tray_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+				app_tray_dispatch(wm.app_tray);
+			}
+			if (notif_idx >= 0 && (pfds[notif_idx].revents & POLLIN)) {
+				if (notif_watch_dispatch(&wm.notif)) {
+					draw_bar(&wm);
+				}
+			}
 			int sub_base = nfds - nsub_poll;
 			for (int k = 0; k < nsub_poll; k++) {
 				short re = pfds[sub_base + k].revents;
@@ -2318,6 +2769,9 @@ int main(int argc, char *argv[]) {
 		if (now >= next_poll_ms) {
 			next_poll_ms = now + 2000;
 			bool changed = sys_telemetry_poll(&wm.telemetry);
+			if (wm.mpris) mpris_tick(wm.mpris);
+			if (wm.app_tray) app_tray_tick(wm.app_tray);
+			if (notif_watch_refresh(&wm.notif)) changed = true;
 			char ck_now[32];
 			format_clock_key(ck_now, sizeof(ck_now));
 			if (changed || strcmp(ck_now, wm.last_clock_key) != 0) {
@@ -2326,6 +2780,14 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
+	close_tray_menu(&wm);
+	if (wm.xembed) {
+		xembed_tray_destroy(wm.xembed);
+		wm.xembed = NULL;
+	}
+	if (wm.app_tray) app_tray_destroy(wm.app_tray);
+	if (wm.mpris) mpris_destroy(wm.mpris);
+	notif_watch_fini(&wm.notif);
 	ipc_server_fini(&wm);
 
 	while (wm.clients) {

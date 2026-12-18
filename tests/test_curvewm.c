@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * test_curvewm.c - Unit and integration tests for curvewm 0.2.5 shared modules
+ * test_curvewm.c - Unit and integration tests for curvewm 0.2.6 shared modules
  * (ui_draw 4-color semantic palettes & picture wallpapers, sys_telemetry, layout,
- * bar_render 4-color icon rules, ipc_proto, xcursor_file Xcur loader,
- * curve-brightness, curve-power-ctl S3 wakeup sanitizer & elogind/nvidia-sleep.sh
- * delegation, and startcurve bounded session log rotation).
+ * bar_render 4-color icon rules + MPRIS/App-Tray/Notification pills, notif_state,
+ * tray_menu, ipc_proto, xcursor_file Xcur loader, curve-brightness,
+ * curve-power-ctl S3 wakeup sanitizer & elogind/nvidia-sleep.sh delegation,
+ * and startcurve bounded session log rotation).
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -13,7 +14,9 @@
 #include "../src/bar_render.h"
 #include "../src/ipc_proto.h"
 #include "../src/layout.h"
+#include "../src/notif_state.h"
 #include "../src/sys_telemetry.h"
+#include "../src/tray_menu.h"
 #include "../src/ui_draw.h"
 #include "../src/xcursor_file.h"
 
@@ -377,6 +380,27 @@ static void test_bar_rendering(const char *proof_dir) {
 	st.focused_app = "foot";
 	st.focused_title = "lesserfield@curve:~";
 	st.telemetry = &td;
+	st.media_visible = true;
+	st.media_artist = "Nils Frahm";
+	st.media_title = "Says";
+	st.notif_enabled = true;
+	st.notif_unread = 3;
+	st.notif_dnd = false;
+
+	/* Synthetic 18x18 cyan icon + letter-badge fallback icon for App Tray Pill */
+	uint32_t tray_icon_pix[CURVE_TRAY_ICON * CURVE_TRAY_ICON];
+	for (int i = 0; i < CURVE_TRAY_ICON * CURVE_TRAY_ICON; i++) {
+		tray_icon_pix[i] = 0xff22cc88u;
+	}
+	struct curve_tray_slot tray_slots[2];
+	memset(tray_slots, 0, sizeof(tray_slots));
+	tray_slots[0].argb = tray_icon_pix;
+	tray_slots[0].w = CURVE_TRAY_ICON;
+	tray_slots[0].h = CURVE_TRAY_ICON;
+	tray_slots[1].badge[0] = 'T';
+	tray_slots[1].badge[1] = '\0';
+	st.tray = tray_slots;
+	st.tray_count = 2;
 
 	int w = 1280, h = CURVE_BAR_HEIGHT;
 	uint32_t *pix_dk_act = calloc((size_t)w * (size_t)h, 4);
@@ -391,25 +415,39 @@ static void test_bar_rendering(const char *proof_dir) {
 	CHECK(bar_hit_test(&hits, hits.app_menu.x + 10, 19, &ws) == BAR_HIT_APP_MENU);
 	CHECK(bar_hit_test(&hits, hits.ws_dots[2].x + 10, 19, &ws) == BAR_HIT_WS_DOT && ws == 3);
 	CHECK(bar_hit_test(&hits, hits.window_menu.x + 10, 19, &ws) == BAR_HIT_WINDOW_MENU);
+	CHECK(hits.notif.w > 20);
+	CHECK(bar_hit_test(&hits, hits.notif.x + 10, 19, &ws) == BAR_HIT_NOTIFICATIONS);
 	CHECK(bar_hit_test(&hits, hits.clock.x + 10, 19, &ws) == BAR_HIT_CLOCK);
 	CHECK(bar_hit_test(&hits, hits.media_prev.x + 4, 19, &ws) == BAR_HIT_MEDIA_PREV);
 	CHECK(bar_hit_test(&hits, hits.media_toggle.x + 4, 19, &ws) == BAR_HIT_MEDIA_TOGGLE);
 	CHECK(bar_hit_test(&hits, hits.media_next.x + 4, 19, &ws) == BAR_HIT_MEDIA_NEXT);
 	CHECK(bar_hit_test(&hits, hits.telemetry.x + 10, 19, &ws) == BAR_HIT_TELEMETRY);
+	CHECK(hits.app_tray.w > 40 && hits.tray_slot_count == 2);
+	CHECK(bar_hit_test(&hits, hits.tray_slots[0].x + 10, 19, &ws) == BAR_HIT_APP_TRAY && ws == 0);
+	CHECK(bar_hit_test(&hits, hits.tray_slots[1].x + 10, 19, &ws) == BAR_HIT_APP_TRAY && ws == 1);
 	CHECK(bar_hit_test(&hits, hits.quick_settings.x + 10, 19, &ws) == BAR_HIT_QUICK_SETTINGS);
 	CHECK(bar_hit_test(&hits, hits.layout_btn.x + 10, 19, &ws) == BAR_HIT_LAYOUT);
 
+	/* Verify icon pixel blitted into App Tray slot 0 */
+	int s0cx = hits.tray_slots[0].x + hits.tray_slots[0].w / 2;
+	int s0cy = hits.tray_slots[0].y + hits.tray_slots[0].h / 2;
+	CHECK(pix_dk_act[(size_t)s0cy * (size_t)w + (size_t)s0cx] == 0xff22cc88u);
+
+	/* Strict left-to-right ordering:
+	 * Logo -> WS -> Focused Window -> Notification -> Clock -> MPRIS -> Telemetry -> App Tray -> Systray -> Layout */
 	CHECK(hits.app_menu.x + hits.app_menu.w < hits.ws_strip.x);
 	CHECK(hits.ws_strip.x + hits.ws_strip.w < hits.window_menu.x);
-	CHECK(hits.window_menu.x + hits.window_menu.w < hits.clock.x);
+	CHECK(hits.window_menu.x + hits.window_menu.w < hits.notif.x);
+	CHECK(hits.notif.x + hits.notif.w < hits.clock.x);
 	CHECK(hits.clock.x + hits.clock.w < hits.media_pill.x);
 	CHECK(hits.media_pill.x + hits.media_pill.w < hits.telemetry.x);
-	CHECK(hits.telemetry.x + hits.telemetry.w < hits.quick_settings.x);
+	CHECK(hits.telemetry.x + hits.telemetry.w < hits.app_tray.x);
+	CHECK(hits.app_tray.x + hits.app_tray.w < hits.quick_settings.x);
 	CHECK(hits.quick_settings.x + hits.quick_settings.w < hits.layout_btn.x);
 
 	/* Strict 4-Color Semantic Icon Accent assertions (Dark Active):
-	 * PINK only on Curve logo, active workspace dot, playing media, and active tiled layout button!
-	 * ZERO pink on focused window pill, date/clock pill, normal telemetry (<80%), or system tray! */
+	 * PINK only on Curve logo, active workspace dot, unread notification bell, playing media, and active tiled layout button!
+	 * ZERO pink on focused window pill, date/clock pill, normal telemetry (<80%), app tray (no attention), or system tray! */
 	if (fonts.icon && fonts.ui) {
 		CHECK(rect_has_pink_accent(pix_dk_act, w, h, hits.app_menu, false));
 		CHECK(rect_has_pink_accent(pix_dk_act, w, h, hits.ws_dots[1], false));
@@ -417,6 +455,8 @@ static void test_bar_rendering(const char *proof_dir) {
 		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.ws_dots[3], false));
 		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.window_menu, false));
 		CHECK(rect_has_bright_white(pix_dk_act, w, h, hits.window_menu));
+		CHECK(rect_has_pink_accent(pix_dk_act, w, h, hits.notif, false));
+		CHECK(rect_has_bright_white(pix_dk_act, w, h, hits.notif));
 		CHECK(!rect_has_pink_accent(pix_dk_act, w, h, hits.clock, false));
 		CHECK(rect_has_bright_white(pix_dk_act, w, h, hits.clock));
 		CHECK(rect_has_pink_accent(pix_dk_act, w, h, hits.media_pill, false));
@@ -435,13 +475,14 @@ static void test_bar_rendering(const char *proof_dir) {
 		CHECK(rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.app_menu, true));
 		CHECK(rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.ws_dots[1], true));
 		CHECK(!rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.window_menu, true));
+		CHECK(rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.notif, true));
 		CHECK(!rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.clock, true));
 		CHECK(!rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.telemetry, true));
 		CHECK(!rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.quick_settings, true));
 		CHECK(rect_has_pink_accent(pix_lt_act, w, h, hits_lt_act.layout_btn, true));
 	}
 
-	/* Dark Muted + Disconnected + Desktop + Floating + >=80% Telemetry Alert state */
+	/* Dark Muted + Disconnected + Desktop + Floating + >=80% Telemetry Alert + Hidden Media + Hidden App Tray + DND Notif */
 	st.theme = CURVE_THEME_DARK;
 	st.has_focused = false;
 	st.focused_app = NULL;
@@ -449,19 +490,27 @@ static void test_bar_rendering(const char *proof_dir) {
 	st.layout = CURVE_LAYOUT_FLOATING;
 	td.net_kind = CURVE_NET_NONE;
 	td.vol_muted = true;
-	td.media_state = CURVE_MEDIA_PAUSED;
+	st.media_visible = false; /* Paused/Stopped/None -> completely hidden */
+	st.tray = NULL;
+	st.tray_count = 0;        /* 0 tray apps -> completely hidden */
+	st.notif_unread = 0;
+	st.notif_dnd = true;
 	td.cpu_pct = 86; /* >= 80% high-load alert -> PINK */
 	struct curve_bar_hitboxes hits_dk_mut;
 	bar_render(pix_dk_mut, w, h, &fonts, &st, &hits_dk_mut);
+	CHECK(hits_dk_mut.media_pill.w == 0);
+	CHECK(hits_dk_mut.app_tray.w == 0 && hits_dk_mut.tray_slot_count == 0);
+	CHECK(hits_dk_mut.notif.w > 20);
 	if (fonts.icon && fonts.ui) {
-		/* Desktop pill, muted/disconnected tray, paused media icon, and floating layout = GREY (no pink, no bright white on tray/desktop/layout) */
+		/* Desktop pill, DND notif pill, muted/disconnected tray, and floating layout = GREY */
 		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.window_menu, false));
 		CHECK(!rect_has_bright_white(pix_dk_mut, w, h, hits_dk_mut.window_menu));
+		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.notif, false));
+		CHECK(!rect_has_bright_white(pix_dk_mut, w, h, hits_dk_mut.notif));
 		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.quick_settings, false));
 		CHECK(!rect_has_bright_white(pix_dk_mut, w, h, hits_dk_mut.quick_settings));
 		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.layout_btn, false));
 		CHECK(!rect_has_bright_white(pix_dk_mut, w, h, hits_dk_mut.layout_btn));
-		CHECK(!rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.media_pill, false));
 		/* CPU >= 80% triggers pink telemetry alert */
 		CHECK(rect_has_pink_accent(pix_dk_mut, w, h, hits_dk_mut.telemetry, false));
 	}
@@ -1050,6 +1099,106 @@ static void test_power_ctl_nvidia_and_elogind_delegation(void) {
 	CHECK(system(cmd) == 0);
 }
 
+static void test_notif_state_and_tray_menu(void) {
+	/* 1. Notification state parser & atomic inotify watcher */
+	struct notif_state ns;
+	CHECK(notif_state_parse("unread=7\ndnd=1\ntotal=23\n", &ns));
+	CHECK(ns.unread == 7 && ns.dnd == true && ns.total == 23);
+	CHECK(!notif_state_parse("unrelated=1\n", &ns));
+	CHECK(ns.unread == 0 && !ns.dnd && ns.total == 0);
+
+	char tdir[128];
+	snprintf(tdir, sizeof(tdir), "/tmp/test-curvewm-notif-%d", (int)getpid());
+	CHECK(mkdir(tdir, 0700) == 0);
+	const char *old_xdg = getenv("XDG_RUNTIME_DIR");
+	char saved_xdg[256] = {0};
+	if (old_xdg) snprintf(saved_xdg, sizeof(saved_xdg), "%s", old_xdg);
+	setenv("XDG_RUNTIME_DIR", tdir, 1);
+
+	struct notif_watch nw;
+	notif_watch_init(&nw);
+	CHECK(nw.cur.unread == 0 && !nw.cur.dnd && nw.cur.total == 0);
+
+	char tmpf[256];
+	snprintf(tmpf, sizeof(tmpf), "%s/curve-notifications.state.tmp", tdir);
+	FILE *fp = fopen(tmpf, "w");
+	CHECK(fp != NULL);
+	fprintf(fp, "unread=4\ndnd=0\ntotal=9\n");
+	fclose(fp);
+	CHECK(rename(tmpf, nw.path) == 0);
+	CHECK(notif_watch_dispatch(&nw) == true);
+	CHECK(nw.cur.unread == 4 && !nw.cur.dnd && nw.cur.total == 9);
+
+	CHECK(notif_state_toggle_dnd_file(nw.path) == true);
+	CHECK(notif_watch_dispatch(&nw) == true);
+	CHECK(nw.cur.unread == 4 && nw.cur.dnd == true && nw.cur.total == 9);
+
+	notif_watch_fini(&nw);
+	unlink(nw.path);
+	rmdir(tdir);
+	if (saved_xdg[0]) setenv("XDG_RUNTIME_DIR", saved_xdg, 1);
+	else unsetenv("XDG_RUNTIME_DIR");
+
+	/* 2. Native Matte-Dark tray_menu layout, hit-testing, and submenu nav */
+	struct tray_menu_item sub[1];
+	memset(sub, 0, sizeof(sub));
+	sub[0].id = 42;
+	snprintf(sub[0].label, sizeof(sub[0].label), "Quit App");
+	sub[0].enabled = true;
+	sub[0].visible = true;
+
+	struct tray_menu_item items[4];
+	memset(items, 0, sizeof(items));
+	items[0].id = 10;
+	snprintf(items[0].label, sizeof(items[0].label), "Show Window");
+	items[0].enabled = true;
+	items[0].visible = true;
+	items[0].toggle = TRAY_TOGGLE_CHECKMARK;
+	items[0].toggle_state = 1;
+
+	items[1].id = 11;
+	items[1].visible = true;
+	items[1].separator = true;
+
+	items[2].id = 12;
+	snprintf(items[2].label, sizeof(items[2].label), "Disabled");
+	items[2].enabled = false;
+	items[2].visible = true;
+
+	items[3].id = 13;
+	snprintf(items[3].label, sizeof(items[3].label), "More");
+	items[3].enabled = true;
+	items[3].visible = true;
+	items[3].children = sub;
+	items[3].n_children = 1;
+
+	struct tray_menu menu;
+	memset(&menu, 0, sizeof(menu));
+	menu.items = items;
+	menu.n_items = 4;
+	menu.hover = 0;
+
+	CHECK(tray_menu_row_count(&menu) == 4);
+	int mw = 0, mh = 0;
+	tray_menu_measure(&menu, NULL, &mw, &mh);
+	CHECK(mw >= 180 && mh > 90);
+	uint32_t *mpix = calloc((size_t)mw * (size_t)mh, 4);
+	CHECK(mpix != NULL);
+	tray_menu_render(&menu, NULL, CURVE_THEME_DARK, mpix, mw, mh);
+	CHECK((mpix[(size_t)(mh / 2) * (size_t)mw + (size_t)(mw / 2)] >> 24) == 0xff);
+	free(mpix);
+
+	CHECK(tray_menu_hit(&menu, NULL, 20, 12) == 0);
+	CHECK(tray_menu_activate_row(&menu, 0) == 10);
+	CHECK(tray_menu_activate_row(&menu, 1) == -2); /* separator */
+	CHECK(tray_menu_activate_row(&menu, 2) == -2); /* disabled */
+	CHECK(tray_menu_activate_row(&menu, 3) == -1); /* enter submenu */
+	CHECK(menu.depth == 1 && tray_menu_row_count(&menu) == 2); /* Back + Quit App */
+	CHECK(tray_menu_activate_row(&menu, 1) == 42);
+	CHECK(tray_menu_activate_row(&menu, 0) == -1); /* Back */
+	CHECK(menu.depth == 0);
+}
+
 int main(int argc, char *argv[]) {
 	const char *proof_dir = NULL;
 	if (argc >= 3 && strcmp(argv[1], "--dump-proof") == 0) {
@@ -1059,6 +1208,7 @@ int main(int argc, char *argv[]) {
 	test_layout_engine();
 	test_telemetry_parsers();
 	test_bar_rendering(proof_dir);
+	test_notif_state_and_tray_menu();
 	test_ipc_formatting();
 	test_brightness_and_power_helpers();
 	test_suspend_wakeup_sanitizer();

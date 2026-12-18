@@ -25,6 +25,7 @@ static void usage(const char *prog) {
 		"Usage: %s [-s socket] <command> [args...]\n"
 		"Commands:\n"
 		"  status [--json|--kv]\n"
+		"  bar-info\n"
 		"  subscribe\n"
 		"  ws <1..10|next|prev>\n"
 		"  move-ws <1..10|next|prev>\n"
@@ -137,6 +138,9 @@ int main(int argc, char *argv[]) {
 			is_status_kv = true;
 			snprintf(wire, sizeof(wire), "status\n");
 		}
+	} else if (strcmp(cmd, "bar-info") == 0) {
+		is_status_kv = true;
+		snprintf(wire, sizeof(wire), "bar-info\n");
 	} else if (strcmp(cmd, "wallpaper") == 0 && optind + 1 < argc) {
 		/* Resolve relative wallpaper paths against caller's CWD before sending */
 		char resolved[PATH_MAX];

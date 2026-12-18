@@ -63,6 +63,54 @@ const char *curve_app_pebble_icon(const char *app_id, const char *title) {
 	return PEBBLE_WS_ACTIVE;
 }
 
+/* Blend a premultiplied ARGB image onto the bar at (x, y), clipped. */
+static void blit_premul(uint32_t *dst, int dw, int dh,
+		int x, int y, const uint32_t *src, int sw, int sh) {
+	for (int row = 0; row < sh; row++) {
+		int dy = y + row;
+		if (dy < 0 || dy >= dh) continue;
+		for (int col = 0; col < sw; col++) {
+			int dx = x + col;
+			if (dx < 0 || dx >= dw) continue;
+			uint32_t s = src[(size_t)row * (size_t)sw + (size_t)col];
+			uint32_t sa = s >> 24;
+			if (sa == 0) continue;
+			uint32_t *d = &dst[(size_t)dy * (size_t)dw + (size_t)dx];
+			if (sa == 255) {
+				*d = s;
+				continue;
+			}
+			/* src-over with premultiplied colours: out = s + d * (1 - sa) */
+			uint32_t inv = 255 - sa;
+			uint32_t out = 0;
+			for (int shift = 0; shift <= 24; shift += 8) {
+				uint32_t sc = (s >> shift) & 0xff;
+				uint32_t dc = (*d >> shift) & 0xff;
+				uint32_t c = sc + (dc * inv + 127) / 255;
+				if (c > 255) c = 255;
+				out |= c << shift;
+			}
+			*d = out;
+		}
+	}
+}
+
+/* Width of the Notification pill: [bell] or [bell 3]. */
+static int notif_pill_width(struct fcft_font *f_icon, struct fcft_font *f_mono,
+		const struct curve_bar_state *st, char *count_buf, size_t cap) {
+	count_buf[0] = '\0';
+	if (st->notif_unread > 99) {
+		snprintf(count_buf, cap, "99+");
+	} else if (st->notif_unread > 0) {
+		snprintf(count_buf, cap, "%d", st->notif_unread);
+	}
+	int iw = ui_measure_text(f_icon, st->notif_dnd ? PEBBLE_BELL_OFF : PEBBLE_BELL);
+	if (iw < 12) iw = 12;
+	int cw = count_buf[0] ? ui_measure_text(f_mono, count_buf) : 0;
+	if (count_buf[0] && cw < 7) cw = 7 * (int)strlen(count_buf);
+	return 9 + iw + (cw > 0 ? 5 + cw : 0) + 9;
+}
+
 static void format_local_date_time(char *date_buf, size_t dcap,
 		char *time_buf, size_t tcap) {
 	time_t now = time(NULL);
@@ -255,6 +303,54 @@ void bar_render(uint32_t *pixels, int w, int h,
 		rx = bx - gap;
 	}
 
+	/* 7b. App Tray Pill (StatusNotifierItem / AppIndicator / XEmbed icons),
+	 * immediately left of the Systray pill and completely hidden when there
+	 * are no tray icons. Slots are CURVE_TRAY_SLOT_W wide; icons are 18x18. */
+	if (st->tray && st->tray_count > 0) {
+		int min_left = clock_x + clock_pw + gap + 6;
+		int max_slots = (rx - min_left - 2 * CURVE_TRAY_PAD) / CURVE_TRAY_SLOT_W;
+		int n = st->tray_count;
+		if (n > CURVE_BAR_MAX_TRAY) n = CURVE_BAR_MAX_TRAY;
+		if (n > max_slots) n = max_slots;
+		if (n > 0) {
+			int pw = 2 * CURVE_TRAY_PAD + n * CURVE_TRAY_SLOT_W;
+			int bx = rx - pw;
+			bool attention = false;
+			for (int i = 0; i < n; i++) attention |= st->tray[i].attention;
+			ui_draw_pill(pixels, w, h, bx, py, pw, ph, pr, pal->bg_surface,
+				attention ? pal->accent_border : pal->border);
+
+			int icon_y = py + (ph - CURVE_TRAY_ICON) / 2;
+			for (int i = 0; i < n; i++) {
+				const struct curve_tray_slot *s = &st->tray[i];
+				int sx = bx + CURVE_TRAY_PAD + i * CURVE_TRAY_SLOT_W;
+				int ix = sx + (CURVE_TRAY_SLOT_W - CURVE_TRAY_ICON) / 2;
+				if (s->argb && s->w > 0 && s->h > 0) {
+					blit_premul(pixels, w, h,
+						ix + (CURVE_TRAY_ICON - s->w) / 2,
+						icon_y + (CURVE_TRAY_ICON - s->h) / 2,
+						s->argb, s->w, s->h);
+				} else if (!s->native) {
+					/* No usable icon (e.g. SVG-only theme): letter badge */
+					ui_fill_rounded_rect(pixels, w, h, ix + 1, icon_y + 1,
+						CURVE_TRAY_ICON - 2, CURVE_TRAY_ICON - 2, 4.0f, pal->accent_soft);
+					const char *letter = s->badge[0] ? s->badge : "?";
+					int lw = ui_measure_text(f_bold, letter);
+					ui_draw_text(dst, f_bold, letter, ix + (CURVE_TRAY_ICON - lw) / 2,
+						base_bold, ix + CURVE_TRAY_ICON, pal->text_primary);
+				}
+				if (hits) {
+					hits->tray_slots[i] = (struct curve_rect){ sx, py, CURVE_TRAY_SLOT_W, ph };
+				}
+			}
+			if (hits) {
+				hits->app_tray = (struct curve_rect){ bx, py, pw, ph };
+				hits->tray_slot_count = n;
+			}
+			rx = bx - gap;
+		}
+	}
+
 	/* 6. Hardware Telemetry Pill (CPU / RAM / Disk / GPU / Net with coral thresholds) */
 	if (st->telemetry && rx > clock_x + clock_pw + 90) {
 		const struct curve_telemetry_data *td = st->telemetry;
@@ -354,15 +450,17 @@ void bar_render(uint32_t *pixels, int w, int h,
 		}
 	}
 
-	/* 5. Auto-hiding MPRIS Media Pill (only when Playing or Paused) */
-	if (st->telemetry && st->telemetry->media_state != CURVE_MEDIA_NONE) {
-		const struct curve_telemetry_data *td = st->telemetry;
-		bool playing = (td->media_state == CURVE_MEDIA_PLAYING);
+	/* 5. Now Playing (MPRIS) Pill: only while some player is Playing.
+	 * Paused, Stopped or no player at all => the pill is not drawn. */
+	if (st->media_visible) {
+		const bool playing = true;
+		const char *artist = st->media_artist ? st->media_artist : "";
+		const char *title = st->media_title ? st->media_title : "";
 		char track[240];
-		if (td->media_artist[0] && td->media_title[0]) {
-			snprintf(track, sizeof(track), "%s - %s", td->media_artist, td->media_title);
-		} else if (td->media_title[0]) {
-			snprintf(track, sizeof(track), "%s", td->media_title);
+		if (artist[0] && title[0]) {
+			snprintf(track, sizeof(track), "%s - %s", artist, title);
+		} else if (title[0]) {
+			snprintf(track, sizeof(track), "%s", title);
 		} else {
 			snprintf(track, sizeof(track), "Media");
 		}
@@ -448,9 +546,13 @@ void bar_render(uint32_t *pixels, int w, int h,
 		}
 	}
 
-	/* ================= LEFT ZONE #3: FOCUSED WINDOW PILL ================= */
+	/* ================= LEFT ZONE #3 + #4: FOCUSED WINDOW + NOTIFICATION PILLS ================= */
+	char notif_count[8];
+	int notif_pw = st->notif_enabled
+		? notif_pill_width(f_icon, f_mono, st, notif_count, sizeof(notif_count)) : 0;
 	{
 		int avail = clock_x - gap - lx;
+		if (notif_pw > 0) avail -= notif_pw + gap;
 		if (avail >= 56) {
 			const char *label = (st->has_focused && st->focused_app && st->focused_app[0])
 				? st->focused_app
@@ -485,6 +587,34 @@ void bar_render(uint32_t *pixels, int w, int h,
 			if (hits) {
 				hits->window_menu = (struct curve_rect){ lx, py, pw, ph };
 			}
+			lx += pw + gap;
+		}
+	}
+
+	/* 4. Notification Pill, immediately right of the Focused Window pill.
+	 * 4-Color Semantic Rule:
+	 *   - unread > 0 : coral bell + coral border, WHITE count (text_primary)
+	 *   - 0 unread   : neutral grey bell (text_secondary)
+	 *   - DND on     : muted grey bell-off (text_muted), count muted too */
+	if (notif_pw > 0 && lx + notif_pw <= clock_x - gap) {
+		bool unread = (st->notif_unread > 0);
+		const char *bell = st->notif_dnd ? PEBBLE_BELL_OFF : PEBBLE_BELL;
+		uint32_t bell_col = st->notif_dnd ? pal->text_muted
+			: (unread ? pal->accent : pal->text_secondary);
+		uint32_t border = (unread && !st->notif_dnd) ? pal->accent_border : pal->border;
+		ui_draw_pill(pixels, w, h, lx, py, notif_pw, ph, pr, pal->bg_surface, border);
+
+		int iw = ui_measure_text(f_icon, bell);
+		if (iw < 12) iw = 12;
+		int tx = lx + 9;
+		ui_draw_text(dst, f_icon, bell, tx, base_icon, lx + notif_pw - 4, bell_col);
+		tx += iw + 5;
+		if (notif_count[0]) {
+			ui_draw_text(dst, f_mono, notif_count, tx, base_mono, lx + notif_pw - 4,
+				st->notif_dnd ? pal->text_muted : pal->text_primary);
+		}
+		if (hits) {
+			hits->notif = (struct curve_rect){ lx, py, notif_pw, ph };
 		}
 	}
 
@@ -492,26 +622,36 @@ void bar_render(uint32_t *pixels, int w, int h,
 }
 
 enum curve_bar_hit bar_hit_test(const struct curve_bar_hitboxes *hits,
-		int x, int y, int *out_ws) {
-	if (out_ws) *out_ws = 0;
+		int x, int y, int *out_idx) {
+	if (out_idx) *out_idx = 0;
 	if (!hits) return BAR_HIT_NONE;
 
 	if (rect_contains(hits->app_menu, x, y)) return BAR_HIT_APP_MENU;
 	if (rect_contains(hits->ws_strip, x, y)) {
 		for (int i = 0; i < 5; i++) {
 			if (rect_contains(hits->ws_dots[i], x, y)) {
-				if (out_ws) *out_ws = hits->ws_dot_num[i];
+				if (out_idx) *out_idx = hits->ws_dot_num[i];
 				return BAR_HIT_WS_DOT;
 			}
 		}
 		return BAR_HIT_WS_STRIP;
 	}
 	if (rect_contains(hits->window_menu, x, y)) return BAR_HIT_WINDOW_MENU;
+	if (rect_contains(hits->notif, x, y)) return BAR_HIT_NOTIFICATIONS;
 	if (rect_contains(hits->clock, x, y)) return BAR_HIT_CLOCK;
 	if (rect_contains(hits->media_prev, x, y)) return BAR_HIT_MEDIA_PREV;
 	if (rect_contains(hits->media_toggle, x, y)) return BAR_HIT_MEDIA_TOGGLE;
 	if (rect_contains(hits->media_next, x, y)) return BAR_HIT_MEDIA_NEXT;
 	if (rect_contains(hits->telemetry, x, y)) return BAR_HIT_TELEMETRY;
+	if (rect_contains(hits->app_tray, x, y)) {
+		for (int i = 0; i < hits->tray_slot_count && i < CURVE_BAR_MAX_TRAY; i++) {
+			if (rect_contains(hits->tray_slots[i], x, y)) {
+				if (out_idx) *out_idx = i;
+				return BAR_HIT_APP_TRAY;
+			}
+		}
+		return BAR_HIT_NONE; /* padding between slots */
+	}
 	if (rect_contains(hits->quick_settings, x, y)) return BAR_HIT_QUICK_SETTINGS;
 	if (rect_contains(hits->layout_btn, x, y)) return BAR_HIT_LAYOUT;
 	return BAR_HIT_NONE;

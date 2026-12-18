@@ -41,6 +41,32 @@ resolve_brightness_bin() {
 	return 1
 }
 
+resolve_mpris_bin() {
+	if [ -x /usr/bin/curve-mpris ]; then
+		printf '%s' /usr/bin/curve-mpris
+		return 0
+	fi
+	if [ -x /usr/lib/curvewm/curve-mpris ]; then
+		printf '%s' /usr/lib/curvewm/curve-mpris
+		return 0
+	fi
+	case "$0" in
+	*/*)
+		script_dir=${0%/*}
+		[ -n "$script_dir" ] || script_dir=/
+		if [ -x "$script_dir/curve-mpris" ]; then
+			printf '%s' "$script_dir/curve-mpris"
+			return 0
+		fi
+		;;
+	esac
+	if command -v curve-mpris >/dev/null 2>&1; then
+		command -v curve-mpris
+		return 0
+	fi
+	return 1
+}
+
 do_vol_get() {
 	if command -v wpctl >/dev/null 2>&1; then
 		out=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)
@@ -167,6 +193,12 @@ do_bright_step() {
 }
 
 do_media_status() {
+	if mpris_bin=$(resolve_mpris_bin); then
+		if out=$("$mpris_bin" status 2>/dev/null) && [ -n "$out" ]; then
+			printf '%s\n' "$out"
+			return 0
+		fi
+	fi
 	if command -v playerctl >/dev/null 2>&1; then
 		st=$(playerctl status 2>/dev/null | head -n 1 || true)
 		case "$st" in
@@ -180,6 +212,18 @@ do_media_status() {
 	fi
 	printf 'None\t\t\n'
 	return 0
+}
+
+do_media_cmd() {
+	cmd=$1
+	if mpris_bin=$(resolve_mpris_bin); then
+		"$mpris_bin" "$cmd" >/dev/null 2>&1 || :
+		return 0
+	fi
+	if [ "$cmd" = "prev" ]; then
+		cmd=previous
+	fi
+	try_cmd playerctl "$cmd" || :
 }
 
 do_screenshot() {
@@ -320,13 +364,13 @@ media-status)
 	do_media_status
 	;;
 media-play-pause|play-pause)
-	try_cmd playerctl play-pause || :
+	do_media_cmd play-pause
 	;;
 media-next|next)
-	try_cmd playerctl next || :
+	do_media_cmd next
 	;;
 media-prev|prev)
-	try_cmd playerctl previous || :
+	do_media_cmd prev
 	;;
 screenshot)
 	do_screenshot full

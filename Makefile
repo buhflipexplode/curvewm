@@ -7,9 +7,9 @@ PKG_CONFIG ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
 CC ?= cc
 
-WL_PKGS = wlroots-0.18 wayland-server xcb xkbcommon pixman-1 fcft libdrm libpng
-X11_PKGS = xcb xcb-randr xcb-render xcb-keysyms xkbcommon pixman-1 fcft libpng
-TEST_PKGS = pixman-1 fcft libpng
+WL_PKGS = wlroots-0.18 wayland-server xcb xcb-composite xcb-damage xkbcommon pixman-1 fcft libdrm libpng dbus-1
+X11_PKGS = xcb xcb-composite xcb-damage xcb-randr xcb-render xcb-keysyms xkbcommon pixman-1 fcft libpng dbus-1
+TEST_PKGS = pixman-1 fcft libpng dbus-1
 LAYER_SHELL_XML = protocols/wlr-layer-shell-unstable-v1.xml
 OUTPUT_POWER_XML = protocols/wlr-output-power-management-unstable-v1.xml
 
@@ -17,10 +17,12 @@ CFLAGS ?= -O2
 WARNFLAGS = -Wall -Wextra -Wno-unused-parameter
 BASE_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 -I. -Isrc $(WARNFLAGS) $(CFLAGS)
 
-SHARED_SRCS = src/ui_draw.c src/sys_telemetry.c src/layout.c src/bar_render.c
-SHARED_HDRS = src/ui_draw.h src/sys_telemetry.h src/layout.h src/bar_render.h src/ipc_proto.h src/stb_image.h src/xcursor_file.h
+SHARED_SRCS = src/ui_draw.c src/sys_telemetry.c src/layout.c src/bar_render.c src/notif_state.c src/tray_menu.c
+SHARED_HDRS = src/ui_draw.h src/sys_telemetry.h src/layout.h src/bar_render.h src/notif_state.h src/tray_menu.h src/ipc_proto.h src/stb_image.h src/xcursor_file.h
+WM_PILL_SRCS = src/dbus_util.c src/mpris_dbus.c src/app_tray.c src/dbusmenu.c src/tray_icon.c src/xembed_tray.c
+WM_PILL_HDRS = src/dbus_util.h src/mpris_dbus.h src/app_tray.h src/dbusmenu.h src/tray_icon.h src/xembed_tray.h
 
-TARGETS ?= curvewm curvewm-x11 curvewm-ctl curve-brightness curve-power-ctl yserver-wrap curve-dpms
+TARGETS ?= curvewm curvewm-x11 curvewm-ctl curve-mpris curve-brightness curve-power-ctl yserver-wrap curve-dpms
 GEN_HEADERS = xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
 	wlr-output-power-management-unstable-v1-protocol.h \
 	wlr-output-power-management-unstable-v1-client-protocol.h \
@@ -44,18 +46,22 @@ wlr-output-power-management-unstable-v1-client-protocol.h: $(OUTPUT_POWER_XML)
 wlr-output-power-management-unstable-v1-protocol.c: $(OUTPUT_POWER_XML)
 	$(WAYLAND_SCANNER) private-code $(OUTPUT_POWER_XML) $@
 
-curvewm: src/curvewm.c $(SHARED_SRCS) $(SHARED_HDRS) xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h wlr-output-power-management-unstable-v1-protocol.h
+curvewm: src/curvewm.c $(SHARED_SRCS) $(WM_PILL_SRCS) $(SHARED_HDRS) $(WM_PILL_HDRS) xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h wlr-output-power-management-unstable-v1-protocol.h
 	$(CC) $(BASE_CFLAGS) -DWLR_USE_UNSTABLE $$($(PKG_CONFIG) --cflags $(WL_PKGS)) \
-		-o $@ src/curvewm.c $(SHARED_SRCS) $(LDFLAGS) $$($(PKG_CONFIG) --libs $(WL_PKGS)) -lm
+		-o $@ src/curvewm.c $(SHARED_SRCS) $(WM_PILL_SRCS) $(LDFLAGS) $$($(PKG_CONFIG) --libs $(WL_PKGS)) -lm
 
 curve-dpms: src/curve-dpms.c wlr-output-power-management-unstable-v1-client-protocol.h wlr-output-power-management-unstable-v1-protocol.c
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags wayland-client) \
 		-o $@ src/curve-dpms.c wlr-output-power-management-unstable-v1-protocol.c \
 		$(LDFLAGS) $$($(PKG_CONFIG) --libs wayland-client)
 
-curvewm-x11: src/curvewm-x11.c src/x11_cursor.h $(SHARED_SRCS) $(SHARED_HDRS)
+curvewm-x11: src/curvewm-x11.c src/x11_cursor.h $(SHARED_SRCS) $(WM_PILL_SRCS) $(SHARED_HDRS) $(WM_PILL_HDRS)
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags $(X11_PKGS)) \
-		-o $@ src/curvewm-x11.c $(SHARED_SRCS) $(LDFLAGS) $$($(PKG_CONFIG) --libs $(X11_PKGS)) -lm
+		-o $@ src/curvewm-x11.c $(SHARED_SRCS) $(WM_PILL_SRCS) $(LDFLAGS) $$($(PKG_CONFIG) --libs $(X11_PKGS)) -lm
+
+curve-mpris: src/curve-mpris.c src/mpris_dbus.c src/dbus_util.c src/mpris_dbus.h src/dbus_util.h
+	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags dbus-1) \
+		-o $@ src/curve-mpris.c src/mpris_dbus.c src/dbus_util.c $(LDFLAGS) $$($(PKG_CONFIG) --libs dbus-1)
 
 curvewm-ctl: src/curvewm-ctl.c src/ipc_proto.h
 	$(CC) $(BASE_CFLAGS) -o $@ src/curvewm-ctl.c $(LDFLAGS)
@@ -69,9 +75,9 @@ curve-power-ctl: src/curve-power-ctl.c src/ipc_proto.h
 yserver-wrap: src/yserver-wrap.c
 	$(CC) $(BASE_CFLAGS) -o $@ src/yserver-wrap.c $(LDFLAGS)
 
-test-curvewm: tests/test_curvewm.c $(SHARED_SRCS) $(SHARED_HDRS)
+test-curvewm: tests/test_curvewm.c $(SHARED_SRCS) src/dbus_util.c src/dbusmenu.c $(SHARED_HDRS) src/dbus_util.h src/dbusmenu.h
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags $(TEST_PKGS)) \
-		-o $@ tests/test_curvewm.c $(SHARED_SRCS) $(LDFLAGS) $$($(PKG_CONFIG) --libs $(TEST_PKGS)) -lm
+		-o $@ tests/test_curvewm.c $(SHARED_SRCS) src/dbus_util.c src/dbusmenu.c $(LDFLAGS) $$($(PKG_CONFIG) --libs $(TEST_PKGS)) -lm
 
 install: $(TARGETS)
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)/man1 $(DESTDIR)$(PREFIX)/share/licenses/curvewm \
@@ -82,6 +88,8 @@ install: $(TARGETS)
 		$(DESTDIR)$(PREFIX)/share/xdg-desktop-portal
 	install -m 755 curvewm $(DESTDIR)$(BINDIR)/curvewm
 	install -m 755 curvewm-ctl $(DESTDIR)$(BINDIR)/curvewm-ctl
+	install -m 755 curve-mpris $(DESTDIR)$(BINDIR)/curve-mpris
+	ln -sf ../../bin/curve-mpris $(DESTDIR)$(PREFIX)/lib/curvewm/curve-mpris
 	install -m 755 curve-brightness $(DESTDIR)$(BINDIR)/curve-brightness
 	install -m 755 curve-power-ctl $(DESTDIR)$(BINDIR)/curve-power-ctl
 	install -m 755 bin/curve-hotkey $(DESTDIR)$(BINDIR)/curve-hotkey
@@ -111,6 +119,7 @@ check: $(TARGETS) test-curvewm
 	./test-curvewm
 	./curvewm -h >/dev/null 2>&1
 	./curvewm-ctl -h >/dev/null 2>&1
+	./curve-mpris -h >/dev/null 2>&1
 	./curve-brightness -h >/dev/null 2>&1
 	./curve-power-ctl -h >/dev/null 2>&1
 	./curve-dpms -h >/dev/null 2>&1
@@ -121,6 +130,6 @@ check: $(TARGETS) test-curvewm
 	if command -v mandoc >/dev/null 2>&1; then mandoc -Tlint man/curvewm.1 && mandoc -Tlint man/curvewm-x11.1 && mandoc -Tlint man/curvewm-ctl.1; fi
 
 clean:
-	rm -f curvewm curvewm-x11 curvewm-ctl curve-brightness curve-power-ctl yserver-wrap curve-dpms test-curvewm $(GEN_HEADERS)
+	rm -f curvewm curvewm-x11 curvewm-ctl curve-mpris curve-brightness curve-power-ctl yserver-wrap curve-dpms test-curvewm $(GEN_HEADERS)
 
 .PHONY: all install check clean

@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * curvewm - Wayland desktop compositor and hybrid tiling/floating window manager
- * for Curve Linux (0.2.5).
+ * for Curve Linux (0.2.6).
  *
  * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, stb_image,
- * and libxkbcommon.
+ * libdbus-1, libxcb, and libxkbcommon.
  */
 
 #ifndef _POSIX_C_SOURCE
@@ -14,11 +14,16 @@
 #define WLR_USE_UNSTABLE 1
 #endif
 
+#include "app_tray.h"
 #include "bar_render.h"
 #include "ipc_proto.h"
 #include "layout.h"
+#include "mpris_dbus.h"
+#include "notif_state.h"
 #include "sys_telemetry.h"
+#include "tray_menu.h"
 #include "ui_draw.h"
+#include "xembed_tray.h"
 
 #include <ctype.h>
 #include <drm_fourcc.h>
@@ -158,6 +163,25 @@ struct curve_server {
 	/* Telemetry & typography */
 	struct curve_telemetry telemetry;
 	struct curve_fonts fonts;
+
+	/* Native MPRIS, SNI/AppIndicator/XEmbed tray, notifications, and tray menu */
+	struct mpris *mpris;
+	struct wl_event_source *mpris_fd_src;
+	int mpris_fd;
+	struct app_tray *app_tray;
+	struct wl_event_source *tray_fd_src;
+	int tray_fd;
+	struct xembed_tray *xembed;
+	xcb_connection_t *xembed_conn;
+	struct wl_event_source *xembed_fd_src;
+	struct notif_watch notif;
+	struct wl_event_source *notif_fd_src;
+
+	struct tray_menu *active_menu;
+	struct wlr_scene_buffer *menu_node;
+	struct wlr_output *menu_output;
+	int menu_anchor_x, menu_anchor_y;
+	int menu_x, menu_y, menu_w, menu_h;
 
 	/* Workspaces & hybrid layout state */
 	int current_ws;              /* 1..10 */
@@ -614,10 +638,22 @@ static void spawn_palette(void) {
 	spawn_command((menu && *menu) ? menu : "fuzzel");
 }
 
-static void spawn_shell_view(const char *flag) {
+static const char *resolve_shell_bin(void) {
+	const char *env = getenv("CURVE_SHELL_BIN");
+	if (env && *env && access(env, X_OK) == 0) {
+		return env;
+	}
 	if (access("/usr/bin/curve-shell", X_OK) == 0) {
-		char cmd[128];
-		snprintf(cmd, sizeof(cmd), "/usr/bin/curve-shell %s", flag);
+		return "/usr/bin/curve-shell";
+	}
+	return NULL;
+}
+
+static void spawn_shell_view(const char *flag) {
+	const char *bin = resolve_shell_bin();
+	if (bin) {
+		char cmd[256];
+		snprintf(cmd, sizeof(cmd), "%s %s", bin, flag);
 		spawn_command(cmd);
 		return;
 	}
@@ -924,10 +960,129 @@ static void format_clock_key(char *buf, size_t len) {
 	}
 }
 
+static void tray_badge_from_strings(const char *title, const char *id, char out[8]) {
+	const char *src = (title && *title) ? title : ((id && *id) ? id : "?");
+	for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+		if (isalnum(*p)) {
+			out[0] = (char)toupper(*p);
+			out[1] = '\0';
+			return;
+		}
+	}
+	out[0] = '?';
+	out[1] = '\0';
+}
+
+static void close_tray_menu(struct curve_server *server) {
+	if (!server) return;
+	if (server->menu_node) {
+		wlr_scene_node_destroy(&server->menu_node->node);
+		server->menu_node = NULL;
+	}
+	if (server->active_menu) {
+		struct tray_menu *m = server->active_menu;
+		server->active_menu = NULL;
+		if (server->app_tray) {
+			app_tray_menu_close(server->app_tray, m);
+		}
+	}
+	server->menu_output = NULL;
+	server->menu_w = 0;
+	server->menu_h = 0;
+}
+
+static void render_tray_menu(struct curve_server *server) {
+	if (!server || !server->active_menu) return;
+	int w = 0, h = 0;
+	tray_menu_measure(server->active_menu, &server->fonts, &w, &h);
+	if (w <= 0 || h <= 0) return;
+
+	struct wlr_output *out = server->menu_output ? server->menu_output : get_active_output(server);
+	struct wlr_box box = { 0, 0, 1280, 720 };
+	if (out) {
+		get_output_layout_box(server, out, &box);
+	}
+	int x = server->menu_anchor_x;
+	int y = server->menu_anchor_y;
+	int min_y = box.y + CURVE_BAR_HEIGHT + 4;
+	if (y < min_y) y = min_y;
+	if (x + w > box.x + box.width - 8) x = box.x + box.width - 8 - w;
+	if (x < box.x + 8) x = box.x + 8;
+	if (y + h > box.y + box.height - 8) y = box.y + box.height - 8 - h;
+	if (y < box.y + 4) y = box.y + 4;
+
+	struct curve_pixel_buffer *buf = pixel_buffer_create(w, h);
+	if (!buf) return;
+	tray_menu_render(server->active_menu, &server->fonts, server->theme, buf->pixels, w, h);
+
+	if (!server->menu_node) {
+		server->menu_node = wlr_scene_buffer_create(server->layer_popups, &buf->base);
+	} else {
+		wlr_scene_buffer_set_buffer(server->menu_node, &buf->base);
+	}
+	wlr_scene_node_set_position(&server->menu_node->node, x, y);
+	wlr_scene_node_set_enabled(&server->menu_node->node, true);
+	wlr_buffer_drop(&buf->base);
+
+	server->menu_x = x;
+	server->menu_y = y;
+	server->menu_w = w;
+	server->menu_h = h;
+}
+
+static void on_tray_menu_open(void *data, struct tray_menu *menu, int x, int y) {
+	struct curve_server *server = data;
+	if (!server || !menu) return;
+	curve_shell_notify_hide();
+	if (server->menu_node) {
+		wlr_scene_node_destroy(&server->menu_node->node);
+		server->menu_node = NULL;
+	}
+	server->active_menu = menu;
+	server->menu_anchor_x = x;
+	server->menu_anchor_y = y;
+	server->menu_output = wlr_output_layout_output_at(server->output_layout, x, y);
+	if (!server->menu_output) server->menu_output = get_active_output(server);
+	render_tray_menu(server);
+}
+
 static void update_status_bar(struct curve_server *server) {
 	format_clock_key(server->last_clock_key, sizeof(server->last_clock_key));
 
 	struct curve_view *fv = focused_view(server);
+	struct mpris_now_playing np;
+	memset(&np, 0, sizeof(np));
+	bool has_media = server->mpris && mpris_get_now_playing(server->mpris, &np);
+
+	struct curve_tray_slot slots[CURVE_BAR_MAX_TRAY];
+	int n_slots = 0;
+	int n_sni = server->app_tray ? app_tray_count(server->app_tray) : 0;
+	for (int i = 0; i < n_sni && n_slots < CURVE_BAR_MAX_TRAY; i++) {
+		struct app_tray_item_view v;
+		if (!app_tray_item(server->app_tray, i, &v)) continue;
+		struct curve_tray_slot *s = &slots[n_slots++];
+		memset(s, 0, sizeof(*s));
+		s->argb = v.icon;
+		s->w = v.icon_w;
+		s->h = v.icon_h;
+		s->native = false;
+		s->attention = (v.status == APP_TRAY_ATTENTION);
+		tray_badge_from_strings(v.title, v.id, s->badge);
+	}
+	int n_xembed = server->xembed ? xembed_tray_count(server->xembed) : 0;
+	for (int i = 0; i < n_xembed && n_slots < CURVE_BAR_MAX_TRAY; i++) {
+		int iw = 0, ih = 0;
+		const uint32_t *pix = xembed_tray_icon_pixels(server->xembed, i, &iw, &ih);
+		struct curve_tray_slot *s = &slots[n_slots++];
+		memset(s, 0, sizeof(*s));
+		s->argb = pix;
+		s->w = iw;
+		s->h = ih;
+		s->native = false;
+		s->badge[0] = 'X';
+		s->badge[1] = '\0';
+	}
+
 	struct curve_bar_state st;
 	memset(&st, 0, sizeof(st));
 	st.is_wayland = true;
@@ -940,6 +1095,14 @@ static void update_status_bar(struct curve_server *server) {
 	st.focused_app = fv ? view_app_id_str(fv) : NULL;
 	st.focused_title = fv ? view_title_str(fv) : NULL;
 	st.telemetry = &server->telemetry.data;
+	st.media_visible = has_media;
+	st.media_artist = has_media ? np.artist : NULL;
+	st.media_title = has_media ? np.title : NULL;
+	st.notif_enabled = true;
+	st.notif_unread = server->notif.cur.unread;
+	st.notif_dnd = server->notif.cur.dnd;
+	st.tray = slots;
+	st.tray_count = n_slots;
 
 	struct curve_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
@@ -983,9 +1146,136 @@ static int async_drain_callback(void *data) {
 	return 0;
 }
 
+static void on_mpris_change(void *data) {
+	struct curve_server *server = data;
+	if (server && !server->shutting_down) update_status_bar(server);
+}
+
+static void on_tray_change(void *data) {
+	struct curve_server *server = data;
+	if (server && !server->shutting_down) update_status_bar(server);
+}
+
+static void on_xembed_change(void *data) {
+	struct curve_server *server = data;
+	if (server && !server->shutting_down) update_status_bar(server);
+}
+
+static void sync_mpris_fd(struct curve_server *server);
+static void sync_tray_fd(struct curve_server *server);
+
+static int mpris_fd_callback(int fd, uint32_t mask, void *data) {
+	(void)fd;
+	(void)mask;
+	struct curve_server *server = data;
+	if (server->mpris) {
+		mpris_dispatch(server->mpris);
+		sync_mpris_fd(server);
+	}
+	return 0;
+}
+
+static void sync_mpris_fd(struct curve_server *server) {
+	int fd = server->mpris ? mpris_get_fd(server->mpris) : -1;
+	if (fd == server->mpris_fd) return;
+	if (server->mpris_fd_src) {
+		wl_event_source_remove(server->mpris_fd_src);
+		server->mpris_fd_src = NULL;
+	}
+	server->mpris_fd = fd;
+	if (fd >= 0 && server->event_loop) {
+		server->mpris_fd_src = wl_event_loop_add_fd(
+			server->event_loop, fd, WL_EVENT_READABLE, mpris_fd_callback, server);
+	}
+}
+
+static int tray_fd_callback(int fd, uint32_t mask, void *data) {
+	(void)fd;
+	(void)mask;
+	struct curve_server *server = data;
+	if (server->app_tray) {
+		app_tray_dispatch(server->app_tray);
+		sync_tray_fd(server);
+	}
+	return 0;
+}
+
+static void sync_tray_fd(struct curve_server *server) {
+	int fd = server->app_tray ? app_tray_get_fd(server->app_tray) : -1;
+	if (fd == server->tray_fd) return;
+	if (server->tray_fd_src) {
+		wl_event_source_remove(server->tray_fd_src);
+		server->tray_fd_src = NULL;
+	}
+	server->tray_fd = fd;
+	if (fd >= 0 && server->event_loop) {
+		server->tray_fd_src = wl_event_loop_add_fd(
+			server->event_loop, fd, WL_EVENT_READABLE, tray_fd_callback, server);
+	}
+}
+
+static void teardown_xembed(struct curve_server *server) {
+	if (!server) return;
+	if (server->xembed_fd_src) {
+		wl_event_source_remove(server->xembed_fd_src);
+		server->xembed_fd_src = NULL;
+	}
+	if (server->xembed) {
+		xembed_tray_destroy(server->xembed);
+		server->xembed = NULL;
+	}
+	if (server->xembed_conn) {
+		xcb_disconnect(server->xembed_conn);
+		server->xembed_conn = NULL;
+	}
+}
+
+static int xembed_fd_callback(int fd, uint32_t mask, void *data) {
+	(void)fd;
+	struct curve_server *server = data;
+	if (!server->xembed_conn || !server->xembed) return 0;
+	if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) ||
+			xcb_connection_has_error(server->xembed_conn)) {
+		teardown_xembed(server);
+		if (!server->shutting_down) update_status_bar(server);
+		return 0;
+	}
+	xcb_generic_event_t *ev;
+	while ((ev = xcb_poll_for_event(server->xembed_conn)) != NULL) {
+		xembed_tray_handle_event(server->xembed, ev);
+		free(ev);
+	}
+	if (xcb_connection_has_error(server->xembed_conn)) {
+		teardown_xembed(server);
+		if (!server->shutting_down) update_status_bar(server);
+	}
+	return 0;
+}
+
+static int notif_fd_callback(int fd, uint32_t mask, void *data) {
+	(void)fd;
+	(void)mask;
+	struct curve_server *server = data;
+	if (notif_watch_dispatch(&server->notif) && !server->shutting_down) {
+		update_status_bar(server);
+	}
+	return 0;
+}
+
 static int telemetry_timer_callback(void *data) {
 	struct curve_server *server = data;
 	bool changed = sys_telemetry_poll(&server->telemetry);
+	if (server->mpris) {
+		mpris_tick(server->mpris);
+		sync_mpris_fd(server);
+	}
+	if (server->app_tray) {
+		app_tray_tick(server->app_tray);
+		sync_tray_fd(server);
+	}
+	if (notif_watch_refresh(&server->notif)) {
+		changed = true;
+	}
 	char ck[32];
 	format_clock_key(ck, sizeof(ck));
 	if (changed || strcmp(ck, server->last_clock_key) != 0) {
@@ -1441,6 +1731,7 @@ static void promote_focused_to_master(struct curve_server *server) {
 }
 
 static void dismiss_shell_overlays(struct curve_server *server) {
+	close_tray_menu(server);
 	curve_shell_notify_hide();
 	if (server && server->focused_layer) {
 		const char *ns = server->focused_layer->namespace;
@@ -2007,6 +2298,50 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 		update_wallpaper(server);
 		ipc_notify_subscribers(server);
 		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "notif-changed") == 0) {
+		if (notif_watch_refresh(&server->notif)) {
+			update_status_bar(server);
+		}
+		ipc_send_str(cfd, "OK\n");
+	} else if (strcmp(tok[0], "bar-info") == 0) {
+		struct mpris_now_playing np;
+		memset(&np, 0, sizeof(np));
+		bool has_media = server->mpris && mpris_get_now_playing(server->mpris, &np);
+		int n_sni = server->app_tray ? app_tray_count(server->app_tray) : 0;
+		int n_xembed = server->xembed ? xembed_tray_count(server->xembed) : 0;
+		struct curve_output *co = find_curve_output(server, get_active_output(server));
+		struct curve_bar_hitboxes hb;
+		memset(&hb, 0, sizeof(hb));
+		if (co) hb = co->bar_hits;
+		char resp[1536];
+		snprintf(resp, sizeof(resp),
+			"mpris_visible=%d\n"
+			"mpris_bus=%s\n"
+			"mpris_artist=%s\n"
+			"mpris_title=%s\n"
+			"sni_count=%d\n"
+			"xembed_count=%d\n"
+			"tray_count=%d\n"
+			"notif_unread=%d\n"
+			"notif_dnd=%d\n"
+			"notif_total=%d\n"
+			"menu_open=%d\n"
+			"rect_window=%d,%d,%d,%d\n"
+			"rect_notif=%d,%d,%d,%d\n"
+			"rect_media=%d,%d,%d,%d\n"
+			"rect_tray=%d,%d,%d,%d\n"
+			"rect_systray=%d,%d,%d,%d\n"
+			"END\n",
+			has_media ? 1 : 0, np.bus_name, np.artist, np.title,
+			n_sni, n_xembed, n_sni + n_xembed,
+			server->notif.cur.unread, server->notif.cur.dnd ? 1 : 0, server->notif.cur.total,
+			server->active_menu ? 1 : 0,
+			hb.window_menu.x, hb.window_menu.y, hb.window_menu.w, hb.window_menu.h,
+			hb.notif.x, hb.notif.y, hb.notif.w, hb.notif.h,
+			hb.media_pill.x, hb.media_pill.y, hb.media_pill.w, hb.media_pill.h,
+			hb.app_tray.x, hb.app_tray.y, hb.app_tray.w, hb.app_tray.h,
+			hb.quick_settings.x, hb.quick_settings.y, hb.quick_settings.w, hb.quick_settings.h);
+		ipc_send_str(cfd, resp);
 	} else if (strcmp(tok[0], "theme") == 0 && ntok >= 2) {
 		if (strcmp(tok[1], "dark") == 0) server->theme = CURVE_THEME_DARK;
 		else if (strcmp(tok[1], "light") == 0) server->theme = CURVE_THEME_LIGHT;
@@ -2018,12 +2353,17 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 			close(cfd);
 			return;
 		}
+		if (server->xembed) {
+			xembed_tray_set_bg(server->xembed,
+				curve_palette_get(server->theme)->bg_surface & 0x00ffffffu);
+		}
 		update_wallpaper(server);
 		struct curve_view *v;
 		wl_list_for_each(v, &server->views, link) {
 			if (v->mapped) view_update_decoration(v);
 		}
 		update_status_bar(server);
+		if (server->active_menu) render_tray_menu(server);
 		ipc_notify_subscribers(server);
 		ipc_send_str(cfd, "OK\n");
 	} else {
@@ -2106,8 +2446,9 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 		&keyboard->wlr_keyboard->modifiers);
 }
 
-static bool handle_media_key(bool locked, uint32_t mods,
+static bool handle_media_key(struct curve_server *server, uint32_t mods,
 		xkb_keysym_t sym, uint32_t evdev_code) {
+	bool locked = server->locked;
 	bool shift = (mods & WLR_MODIFIER_SHIFT) != 0;
 
 	switch (sym) {
@@ -2116,9 +2457,15 @@ static bool handle_media_key(bool locked, uint32_t mods,
 	case XKB_KEY_XF86AudioMute:        spawn_hotkey("vol-mute"); return true;
 	case XKB_KEY_XF86AudioMicMute:     spawn_hotkey("mic-mute"); return true;
 	case XKB_KEY_XF86AudioPlay:
-	case XKB_KEY_XF86AudioPause:       spawn_hotkey("media-play-pause"); return true;
-	case XKB_KEY_XF86AudioNext:        spawn_hotkey("media-next"); return true;
-	case XKB_KEY_XF86AudioPrev:        spawn_hotkey("media-prev"); return true;
+	case XKB_KEY_XF86AudioPause:
+		if (!server->mpris || !mpris_play_pause(server->mpris)) spawn_hotkey("media-play-pause");
+		return true;
+	case XKB_KEY_XF86AudioNext:
+		if (!server->mpris || !mpris_next(server->mpris)) spawn_hotkey("media-next");
+		return true;
+	case XKB_KEY_XF86AudioPrev:
+		if (!server->mpris || !mpris_previous(server->mpris)) spawn_hotkey("media-prev");
+		return true;
 	case XKB_KEY_XF86MonBrightnessUp:  spawn_hotkey("bright-up"); return true;
 	case XKB_KEY_XF86MonBrightnessDown:spawn_hotkey("bright-down"); return true;
 	case XKB_KEY_Print:
@@ -2134,9 +2481,15 @@ static bool handle_media_key(bool locked, uint32_t mods,
 	case KEY_VOLUMEDOWN:     spawn_hotkey("vol-down"); return true;
 	case KEY_MUTE:           spawn_hotkey("vol-mute"); return true;
 	case KEY_MICMUTE:        spawn_hotkey("mic-mute"); return true;
-	case KEY_PLAYPAUSE:      spawn_hotkey("media-play-pause"); return true;
-	case KEY_NEXTSONG:       spawn_hotkey("media-next"); return true;
-	case KEY_PREVIOUSSONG:   spawn_hotkey("media-prev"); return true;
+	case KEY_PLAYPAUSE:
+		if (!server->mpris || !mpris_play_pause(server->mpris)) spawn_hotkey("media-play-pause");
+		return true;
+	case KEY_NEXTSONG:
+		if (!server->mpris || !mpris_next(server->mpris)) spawn_hotkey("media-next");
+		return true;
+	case KEY_PREVIOUSSONG:
+		if (!server->mpris || !mpris_previous(server->mpris)) spawn_hotkey("media-prev");
+		return true;
 	case KEY_BRIGHTNESSUP:   spawn_hotkey("bright-up"); return true;
 	case KEY_BRIGHTNESSDOWN: spawn_hotkey("bright-down"); return true;
 	case KEY_SYSRQ:
@@ -2347,16 +2700,50 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		}
 
 		for (int i = 0; i < nsyms; i++) {
-			if (handle_media_key(server->locked, mods, syms[i], 0)) {
+			if (handle_media_key(server, mods, syms[i], 0)) {
 				handled = true;
 				break;
 			}
 		}
-		if (!handled && handle_media_key(server->locked, mods, XKB_KEY_NoSymbol, event->keycode)) {
+		if (!handled && handle_media_key(server, mods, XKB_KEY_NoSymbol, event->keycode)) {
 			handled = true;
 		}
 
-		if (!server->locked) {
+		/* Native tray context menu keyboard navigation */
+		if (!handled && !server->locked && server->active_menu) {
+			for (int i = 0; i < nsyms; i++) {
+				if (syms[i] == XKB_KEY_Escape) {
+					close_tray_menu(server);
+					handled = true;
+					break;
+				} else if (syms[i] == XKB_KEY_Down || syms[i] == XKB_KEY_Up) {
+					int n = tray_menu_row_count(server->active_menu);
+					if (n > 0) {
+						int cur = server->active_menu->hover;
+						if (cur < 0 || cur >= n) cur = (syms[i] == XKB_KEY_Down) ? 0 : (n - 1);
+						else cur = (cur + (syms[i] == XKB_KEY_Down ? 1 : n - 1)) % n;
+						server->active_menu->hover = cur;
+						render_tray_menu(server);
+					}
+					handled = true;
+					break;
+				} else if (syms[i] == XKB_KEY_Return || syms[i] == XKB_KEY_KP_Enter) {
+					int res = tray_menu_activate_row(server->active_menu, server->active_menu->hover);
+					if (res >= 0) {
+						if (server->app_tray) {
+							app_tray_menu_clicked(server->app_tray, server->active_menu, res);
+						}
+						close_tray_menu(server);
+					} else if (res == -1) {
+						render_tray_menu(server);
+					}
+					handled = true;
+					break;
+				}
+			}
+		}
+
+		if (!server->locked && !handled) {
 			/* Ctrl+K command palette */
 			if (!handled && (mods & WLR_MODIFIER_CTRL) &&
 					!(mods & (WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT | WLR_MODIFIER_LOGO))) {
@@ -2692,6 +3079,28 @@ static void process_cursor_motion(struct curve_server *server, uint32_t time_mse
 		return;
 	}
 
+	if (server->active_menu && server->menu_w > 0 && server->menu_h > 0) {
+		int cx = (int)server->cursor->x;
+		int cy = (int)server->cursor->y;
+		int row = -1;
+		if (cx >= server->menu_x && cx < server->menu_x + server->menu_w &&
+				cy >= server->menu_y && cy < server->menu_y + server->menu_h) {
+			row = tray_menu_hit(server->active_menu, &server->fonts,
+				cx - server->menu_x, cy - server->menu_y);
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "left_ptr");
+			wlr_seat_pointer_clear_focus(server->seat);
+			if (row != server->active_menu->hover) {
+				server->active_menu->hover = row;
+				render_tray_menu(server);
+			}
+			return;
+		}
+		if (server->active_menu->hover != -1) {
+			server->active_menu->hover = -1;
+			render_tray_menu(server);
+		}
+	}
+
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface = NULL;
 
@@ -2763,19 +3172,62 @@ static void server_cursor_motion_absolute(struct wl_listener *listener, void *da
 }
 
 static void handle_bar_click(struct curve_server *server,
-		struct curve_output *co, int bx, int by) {
+		struct curve_output *co, int bx, int by, uint32_t button) {
 	server->active_output = co->wlr_output;
 	ipc_notify_subscribers(server);
 
-	int ws = 0;
-	enum curve_bar_hit hit = bar_hit_test(&co->bar_hits, bx, by, &ws);
+	int idx = 0;
+	enum curve_bar_hit hit = bar_hit_test(&co->bar_hits, bx, by, &idx);
+
+	if (hit == BAR_HIT_NOTIFICATIONS) {
+		if (button == BTN_LEFT) {
+			char args[96];
+			snprintf(args, sizeof(args), "--toggle notifications --anchor-x %d",
+				co->bar_hits.notif.x);
+			spawn_shell_view(args);
+		} else if (button == BTN_RIGHT) {
+			if (resolve_shell_bin()) {
+				spawn_shell_view("--notif-dnd-toggle");
+			} else if (notif_state_toggle_dnd_file(server->notif.path) &&
+					notif_watch_refresh(&server->notif)) {
+				update_status_bar(server);
+			}
+		}
+		return;
+	}
+
+	if (hit == BAR_HIT_APP_TRAY) {
+		close_tray_menu(server);
+		struct wlr_box obox = {0};
+		get_output_layout_box(server, co->wlr_output, &obox);
+		int gx = obox.x + bx;
+		int gy = obox.y + by;
+		int n_sni = server->app_tray ? app_tray_count(server->app_tray) : 0;
+		if (idx >= 0 && idx < n_sni) {
+			if (button == BTN_LEFT) {
+				app_tray_activate(server->app_tray, idx, gx, gy);
+			} else if (button == BTN_MIDDLE) {
+				app_tray_secondary_activate(server->app_tray, idx, gx, gy);
+			} else if (button == BTN_RIGHT) {
+				app_tray_context_menu(server->app_tray, idx, gx, gy);
+			}
+		} else if (server->xembed && idx >= n_sni) {
+			int xidx = idx - n_sni;
+			int xbtn = (button == BTN_LEFT) ? 1 : (button == BTN_MIDDLE ? 2 : 3);
+			xembed_tray_click(server->xembed, xidx, xbtn, gx, gy);
+		}
+		return;
+	}
+
+	if (button != BTN_LEFT) return;
+
 	switch (hit) {
 	case BAR_HIT_APP_MENU:
 		spawn_shell_view("--app-menu");
 		break;
 	case BAR_HIT_WS_DOT:
-		if (ws >= 1 && ws <= CURVE_NUM_WORKSPACES) {
-			switch_workspace(server, ws);
+		if (idx >= 1 && idx <= CURVE_NUM_WORKSPACES) {
+			switch_workspace(server, idx);
 		}
 		break;
 	case BAR_HIT_WINDOW_MENU:
@@ -2786,15 +3238,15 @@ static void handle_bar_click(struct curve_server *server,
 		break;
 	case BAR_HIT_MEDIA_PREV:
 		dismiss_shell_overlays(server);
-		spawn_hotkey("media-prev");
+		if (!server->mpris || !mpris_previous(server->mpris)) spawn_hotkey("media-prev");
 		break;
 	case BAR_HIT_MEDIA_TOGGLE:
 		dismiss_shell_overlays(server);
-		spawn_hotkey("media-play-pause");
+		if (!server->mpris || !mpris_play_pause(server->mpris)) spawn_hotkey("media-play-pause");
 		break;
 	case BAR_HIT_MEDIA_NEXT:
 		dismiss_shell_overlays(server);
-		spawn_hotkey("media-next");
+		if (!server->mpris || !mpris_next(server->mpris)) spawn_hotkey("media-next");
 		break;
 	case BAR_HIT_TELEMETRY:
 		dismiss_shell_overlays(server);
@@ -2839,6 +3291,30 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		server->active_output = clicked_out;
 	}
 
+	if (server->active_menu && server->menu_w > 0 && server->menu_h > 0) {
+		int cx = (int)server->cursor->x;
+		int cy = (int)server->cursor->y;
+		if (cx >= server->menu_x && cx < server->menu_x + server->menu_w &&
+				cy >= server->menu_y && cy < server->menu_y + server->menu_h) {
+			if (event->button == BTN_LEFT) {
+				int row = tray_menu_hit(server->active_menu, &server->fonts,
+					cx - server->menu_x, cy - server->menu_y);
+				int res = tray_menu_activate_row(server->active_menu, row);
+				if (res >= 0) {
+					if (server->app_tray) {
+						app_tray_menu_clicked(server->app_tray, server->active_menu, res);
+					}
+					close_tray_menu(server);
+				} else if (res == -1) {
+					render_tray_menu(server);
+				}
+			}
+		} else {
+			close_tray_menu(server);
+		}
+		return;
+	}
+
 	/* Check popups, overlay, top layer-shell, and XWayland override-redirect surfaces first */
 	double sx = 0, sy = 0;
 	struct wlr_surface *ls = scene_tree_surface_at(server->layer_popups,
@@ -2877,8 +3353,9 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 	struct curve_output *bar_co = builtin_bar_at(
 		server, server->cursor->x, server->cursor->y, &bx, &by);
 	if (bar_co) {
-		if (event->button == BTN_LEFT) {
-			handle_bar_click(server, bar_co, bx, by);
+		if (event->button == BTN_LEFT || event->button == BTN_MIDDLE ||
+				event->button == BTN_RIGHT) {
+			handle_bar_click(server, bar_co, bx, by, event->button);
 		}
 		return;
 	}
@@ -2941,13 +3418,28 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
 		struct curve_output *bar_co = builtin_bar_at(
 			server, server->cursor->x, server->cursor->y, &bx, &by);
 		if (bar_co) {
-			int ws_dummy = 0;
-			enum curve_bar_hit hit = bar_hit_test(&bar_co->bar_hits, bx, by, &ws_dummy);
+			int idx = 0;
+			enum curve_bar_hit hit = bar_hit_test(&bar_co->bar_hits, bx, by, &idx);
 			if (hit == BAR_HIT_WS_DOT || hit == BAR_HIT_WS_STRIP) {
 				if (event->delta > 0) {
 					switch_workspace(server, (server->current_ws % CURVE_NUM_WORKSPACES) + 1);
 				} else if (event->delta < 0) {
 					switch_workspace(server, ((server->current_ws + CURVE_NUM_WORKSPACES - 2) % CURVE_NUM_WORKSPACES) + 1);
+				}
+				return;
+			}
+			if (hit == BAR_HIT_APP_TRAY && (event->delta != 0 || event->delta_discrete != 0)) {
+				bool vert = (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL);
+				int delta = event->delta_discrete ? -event->delta_discrete
+					: (event->delta > 0 ? -1 : 1);
+				int n_sni = server->app_tray ? app_tray_count(server->app_tray) : 0;
+				if (idx >= 0 && idx < n_sni) {
+					app_tray_scroll(server->app_tray, idx, delta, vert);
+				} else if (server->xembed && idx >= n_sni) {
+					struct wlr_box obox = {0};
+					get_output_layout_box(server, bar_co->wlr_output, &obox);
+					xembed_tray_click(server->xembed, idx - n_sni,
+						delta > 0 ? 4 : 5, obox.x + bx, obox.y + by);
 				}
 				return;
 			}
@@ -4515,6 +5007,30 @@ static void server_xwayland_ready(struct wl_listener *listener, void *data) {
 			getenv("DISPLAY")) {
 		spawn_command("dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE");
 	}
+	if (server->xwayland->display_name && server->xwayland->display_name[0] != '\0') {
+		teardown_xembed(server);
+		int xscr = 0;
+		server->xembed_conn = xcb_connect(server->xwayland->display_name, &xscr);
+		if (server->xembed_conn && !xcb_connection_has_error(server->xembed_conn)) {
+			uint32_t bg_rgb = curve_palette_get(server->theme)->bg_surface & 0x00ffffffu;
+			server->xembed = xembed_tray_create(server->xembed_conn, xscr,
+				XEMBED_MODE_CAPTURE, bg_rgb, on_xembed_change, server);
+			if (server->xembed) {
+				int xfd = xcb_get_file_descriptor(server->xembed_conn);
+				if (xfd >= 0) {
+					server->xembed_fd_src = wl_event_loop_add_fd(
+						server->event_loop, xfd, WL_EVENT_READABLE,
+						xembed_fd_callback, server);
+				}
+			} else {
+				xcb_disconnect(server->xembed_conn);
+				server->xembed_conn = NULL;
+			}
+		} else if (server->xembed_conn) {
+			xcb_disconnect(server->xembed_conn);
+			server->xembed_conn = NULL;
+		}
+	}
 	wlr_log(WLR_INFO, "XWayland ready on DISPLAY=%s",
 		server->xwayland->display_name ? server->xwayland->display_name : "(none)");
 }
@@ -4523,6 +5039,9 @@ static void server_new_xwayland_surface(struct wl_listener *listener, void *data
 	struct curve_server *server = wl_container_of(listener, server, xwayland_new_surface);
 	struct wlr_xwayland_surface *xsurface = data;
 	if (!xsurface) return;
+	if (server->xembed && xembed_tray_owns_window(server->xembed, xsurface->window_id)) {
+		return;
+	}
 	xsurface->data = NULL;
 
 	if (xsurface->override_redirect) {
@@ -5321,6 +5840,24 @@ int main(int argc, char *argv[]) {
 			&server.new_virtual_pointer);
 	}
 
+	server.mpris_fd = -1;
+	server.tray_fd = -1;
+	notif_watch_init(&server.notif);
+	if (notif_watch_fd(&server.notif) >= 0) {
+		server.notif_fd_src = wl_event_loop_add_fd(
+			server.event_loop, notif_watch_fd(&server.notif),
+			WL_EVENT_READABLE, notif_fd_callback, &server);
+	}
+	server.mpris = mpris_create(on_mpris_change, &server);
+	sync_mpris_fd(&server);
+	struct app_tray_callbacks tray_cb = {
+		.on_change = on_tray_change,
+		.on_menu = on_tray_menu_open,
+		.data = &server,
+	};
+	server.app_tray = app_tray_create(&tray_cb);
+	sync_tray_fd(&server);
+
 	/* Timers, IPC server, and POSIX signals */
 	server.telemetry_timer = wl_event_loop_add_timer(
 		server.event_loop, telemetry_timer_callback, &server);
@@ -5387,11 +5924,19 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-	wlr_log(WLR_INFO, "curvewm 0.2.5 running on WAYLAND_DISPLAY=%s (ipc=%s)",
+	wlr_log(WLR_INFO, "curvewm 0.2.6 running on WAYLAND_DISPLAY=%s (ipc=%s)",
 		socket, server.ipc_sock_path);
 	wl_display_run(server.wl_display);
 	server.shutting_down = true;
 
+	close_tray_menu(&server);
+	teardown_xembed(&server);
+	if (server.mpris_fd_src) wl_event_source_remove(server.mpris_fd_src);
+	if (server.tray_fd_src) wl_event_source_remove(server.tray_fd_src);
+	if (server.notif_fd_src) wl_event_source_remove(server.notif_fd_src);
+	if (server.app_tray) app_tray_destroy(server.app_tray);
+	if (server.mpris) mpris_destroy(server.mpris);
+	notif_watch_fini(&server.notif);
 	ipc_server_fini(&server);
 	if (server.xwayland) {
 		wl_list_remove(&server.xwayland_ready.link);

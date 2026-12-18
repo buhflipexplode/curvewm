@@ -297,9 +297,8 @@ static void start_async_helper(struct curve_telemetry *t) {
 		signal(SIGTERM, SIG_DFL);
 		char cmd[256];
 		snprintf(cmd, sizeof(cmd),
-			"printf 'V:'; %s vol-get 2>/dev/null || echo '50 unmuted'; "
-			"printf 'M:'; %s media-status 2>/dev/null || echo 'None'",
-			hk, hk);
+			"printf 'V:'; %s vol-get 2>/dev/null || echo '50 unmuted'",
+			hk);
 		execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
 		_exit(127);
 	}

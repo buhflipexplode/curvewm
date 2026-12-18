@@ -23,9 +23,12 @@ Features
   1px inactive border (0px in gapless and fullscreen modes).
 - Per-output 38px Kerno-style top bar rendered via pixman-1 + fcft in Matte
   Dark and Daylight Paper themes: Curve logo pill, 5-dot scrollable workspace
-  strip, focused window actions pill, local date and clock pill, auto-hiding
-  MPRIS media pill, 2s non-blocking hardware telemetry pill, quick settings
-  status pill, and layout cycle button.
+  strip, focused window actions pill, notification pill (bell + unread badge +
+  DND toggle), local date and clock pill, auto-hiding native D-Bus MPRIS
+  now-playing pill (shown only while Playing), 2s non-blocking hardware
+  telemetry pill, auto-hiding App Tray pill (StatusNotifierItem, AppIndicator
+  with native Matte-Dark dbusmenu popups, and XEmbed), quick settings status
+  pill, and layout cycle button.
 - Multi-format static picture wallpapers (.jpg/.jpeg, .png, .bmp, .tga, and
   optional .webp) with crisp bilinear cover-scaling per monitor, 0% scrim by
   default, recursive ~/Pictures/Wallpaper and ~/Pictures/Wallpapers startup
