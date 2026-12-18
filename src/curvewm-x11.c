@@ -1590,6 +1590,38 @@ static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 		return;
 	}
 
+	if (strcmp(tok[0], "list-windows") == 0) {
+		char out[16384];
+		size_t off = 0;
+		for (struct x11_client *c = wm->clients; c; c = c->next) {
+			struct curve_window_info wi;
+			memset(&wi, 0, sizeof(wi));
+			wi.id = c->id;
+			wi.ws = c->workspace;
+			wi.focused = (wm->focused == c) ? 1 : 0;
+			wi.minimized = c->minimized ? 1 : 0;
+			wi.maximized = c->maximized ? 1 : 0;
+			wi.fullscreen = c->fullscreen ? 1 : 0;
+			wi.floating = c->floating ? 1 : 0;
+			wi.x = c->x;
+			wi.y = c->y;
+			wi.w = c->w;
+			wi.h = c->h;
+			wi.app_id = c->app_id;
+			wi.title = c->title;
+			char wline[512];
+			int wn = curve_format_window_line(wline, sizeof(wline), &wi);
+			if (wn > 0 && off + (size_t)wn + 8 < sizeof(out)) {
+				memcpy(out + off, wline, (size_t)wn);
+				off += (size_t)wn;
+			}
+		}
+		memcpy(out + off, "END\n", 5);
+		ipc_send_str(cfd, out);
+		close(cfd);
+		return;
+	}
+
 	if (strcmp(tok[0], "status") == 0) {
 		struct curve_status_snapshot st;
 		const char *apps_ptrs[64];
@@ -1659,7 +1691,7 @@ static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 				if (c->id == want) { found = c; break; }
 			}
 			if (found) {
-				found->minimized = false;
+				if (found->minimized) set_minimized(wm, found, false);
 				if (found->workspace != wm->current_ws) switch_workspace(wm, found->workspace);
 				else arrange_workspace(wm);
 				focus_client(wm, found);
@@ -1673,13 +1705,50 @@ static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 				}
 			}
 			if (found) {
-				found->minimized = false;
+				if (found->minimized) set_minimized(wm, found, false);
 				if (found->workspace != wm->current_ws) switch_workspace(wm, found->workspace);
 				else arrange_workspace(wm);
 				focus_client(wm, found);
 				ipc_send_str(cfd, "OK\n");
 			} else ipc_send_str(cfd, "ERR not_found\n");
 		} else ipc_send_str(cfd, "ERR invalid_focus\n");
+	} else if (strcmp(tok[0], "focus-window") == 0 && ntok >= 2) {
+		uint64_t want = strtoull(tok[1], NULL, 0);
+		struct x11_client *found = NULL;
+		for (struct x11_client *c = wm->clients; c; c = c->next) {
+			if (c->id == want) { found = c; break; }
+		}
+		if (found) {
+			if (found->minimized) set_minimized(wm, found, false);
+			if (found->workspace != wm->current_ws) switch_workspace(wm, found->workspace);
+			else arrange_workspace(wm);
+			focus_client(wm, found);
+			ipc_send_str(cfd, "OK\n");
+		} else ipc_send_str(cfd, "ERR not_found\n");
+	} else if (strcmp(tok[0], "minimize-window") == 0 && ntok >= 2) {
+		uint64_t want = strtoull(tok[1], NULL, 0);
+		struct x11_client *found = NULL;
+		for (struct x11_client *c = wm->clients; c; c = c->next) {
+			if (c->id == want) { found = c; break; }
+		}
+		if (found) {
+			bool want_min = !found->minimized;
+			if (ntok >= 3 && strcmp(tok[2], "on") == 0) want_min = true;
+			else if (ntok >= 3 && strcmp(tok[2], "off") == 0) want_min = false;
+			set_minimized(wm, found, want_min);
+			ipc_notify_subscribers(wm);
+			ipc_send_str(cfd, "OK\n");
+		} else ipc_send_str(cfd, "ERR not_found\n");
+	} else if (strcmp(tok[0], "close-window") == 0 && ntok >= 2) {
+		uint64_t want = strtoull(tok[1], NULL, 0);
+		struct x11_client *found = NULL;
+		for (struct x11_client *c = wm->clients; c; c = c->next) {
+			if (c->id == want) { found = c; break; }
+		}
+		if (found) {
+			close_client(wm, found);
+			ipc_send_str(cfd, "OK\n");
+		} else ipc_send_str(cfd, "ERR not_found\n");
 	} else if (strcmp(tok[0], "maximize") == 0) {
 		if (wm->focused) {
 			bool want = !wm->focused->maximized;

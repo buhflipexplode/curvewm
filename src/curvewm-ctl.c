@@ -25,6 +25,7 @@ static void usage(const char *prog) {
 		"Usage: %s [-s socket] <command> [args...]\n"
 		"Commands:\n"
 		"  status [--json|--kv]\n"
+		"  list-windows\n"
 		"  cursor-pos\n"
 		"  bar-info\n"
 		"  subscribe\n"
@@ -32,6 +33,9 @@ static void usage(const char *prog) {
 		"  move-ws <1..10|next|prev>\n"
 		"  layout <master-stack|gapless|floating|cycle>\n"
 		"  focus <next|prev|master|id <id>|app <app_id>>\n"
+		"  focus-window <id>\n"
+		"  minimize-window <id> [toggle|on|off]\n"
+		"  close-window <id>\n"
 		"  maximize [toggle|on|off]\n"
 		"  minimize [toggle|on|off]\n"
 		"  fullscreen [toggle|on|off]\n"
@@ -143,6 +147,9 @@ int main(int argc, char *argv[]) {
 	} else if (strcmp(cmd, "bar-info") == 0) {
 		is_status_kv = true;
 		snprintf(wire, sizeof(wire), "bar-info\n");
+	} else if (strcmp(cmd, "list-windows") == 0) {
+		is_status_kv = true;
+		snprintf(wire, sizeof(wire), "list-windows\n");
 	} else if (strcmp(cmd, "wallpaper") == 0 && optind + 1 < argc) {
 		/* Resolve relative wallpaper paths against caller's CWD before sending */
 		char resolved[PATH_MAX];
@@ -205,16 +212,18 @@ int main(int argc, char *argv[]) {
 	}
 
 	if (is_status_kv) {
+		bool got_end = false;
 		bool got_any = false;
 		while (fgets(line, sizeof(line), fp)) {
 			if (strcmp(line, "END\n") == 0 || strcmp(line, "END\r\n") == 0) {
+				got_end = true;
 				break;
 			}
 			fputs(line, stdout);
 			got_any = true;
 		}
 		fclose(fp);
-		return got_any ? 0 : 1;
+		return (got_any || got_end) ? 0 : 1;
 	}
 
 	if (is_status_json) {

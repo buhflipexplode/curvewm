@@ -38,6 +38,9 @@ Print current workspace, occupied bitmask, layout mode, theme, scrim opacity,
 compositor output brightness, active wallpaper path, multi-monitor output
 geometries, focused window metadata, and running application list as key=value
 lines or single-line JSON.
+.It Ic list-windows
+Print one line per mapped window containing id, workspace, focused, minimized,
+maximized, fullscreen, floating, x, y, w, h, app, and title fields.
 .It Ic cursor-pos
 Print the current global pointer coordinates and enclosing output geometry as
 .Ql OK x=X y=Y ox=OX oy=OY ow=OW oh=OH .
@@ -52,6 +55,17 @@ Move the focused window to another workspace.
 Set or cycle the active tiling/floating layout mode.
 .It Ic focus Ar next | prev | master | id N | app name
 Change window focus or promote the focused window to master.
+.It Ic focus-window Ar id
+Unminimize if needed, switch to the window's workspace, and focus the window
+matching
+.Ar id .
+.It Ic minimize-window Ar id Op Cm toggle | on | off
+Minimize, restore, or toggle minimization on the window matching
+.Ar id .
+.It Ic close-window Ar id
+Request that the window matching
+.Ar id
+close.
 .It Ic maximize Op Cm toggle | on | off
 Toggle or set maximization on the focused window.
 .It Ic minimize Op Cm toggle | on | off

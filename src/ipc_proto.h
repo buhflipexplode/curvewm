@@ -313,4 +313,66 @@ static inline int curve_format_status_json(char *buf, size_t cap,
 	return off;
 }
 
+struct curve_window_info {
+	uint64_t id;
+	int ws;
+	int focused;
+	int minimized;
+	int maximized;
+	int fullscreen;
+	int floating;
+	int x;
+	int y;
+	int w;
+	int h;
+	const char *app_id;
+	const char *title;
+};
+
+static inline void curve_sanitize_ipc_field(char *dst, size_t cap,
+		const char *src, bool replace_spaces) {
+	if (!dst || cap == 0) return;
+	size_t w = 0;
+	if (src) {
+		for (const unsigned char *p = (const unsigned char *)src;
+				*p && w + 1 < cap; p++) {
+			unsigned char c = *p;
+			if (c == '\r' || c == '\n' || c == '\t' || c < 0x20) {
+				dst[w++] = replace_spaces ? '_' : ' ';
+			} else if (replace_spaces && c == ' ') {
+				dst[w++] = '_';
+			} else {
+				dst[w++] = (char)c;
+			}
+		}
+	}
+	dst[w] = '\0';
+}
+
+static inline int curve_format_window_line(char *buf, size_t cap,
+		const struct curve_window_info *wi) {
+	if (!buf || cap == 0 || !wi) return 0;
+	char app[128];
+	char title[256];
+	curve_sanitize_ipc_field(app, sizeof(app),
+		(wi->app_id && wi->app_id[0]) ? wi->app_id : "window", true);
+	curve_sanitize_ipc_field(title, sizeof(title),
+		wi->title ? wi->title : "", false);
+	int n = snprintf(buf, cap,
+		"id=%llu ws=%d focused=%d minimized=%d maximized=%d fullscreen=%d "
+		"floating=%d x=%d y=%d w=%d h=%d app=%s title=%s\n",
+		(unsigned long long)wi->id,
+		wi->ws,
+		wi->focused ? 1 : 0,
+		wi->minimized ? 1 : 0,
+		wi->maximized ? 1 : 0,
+		wi->fullscreen ? 1 : 0,
+		wi->floating ? 1 : 0,
+		wi->x, wi->y, wi->w, wi->h,
+		app, title);
+	if (n < 0) return 0;
+	if ((size_t)n >= cap) return (int)cap - 1;
+	return n;
+}
+
 #endif /* CURVE_IPC_PROTO_H */

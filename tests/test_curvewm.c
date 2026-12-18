@@ -1199,6 +1199,39 @@ static void test_notif_state_and_tray_menu(void) {
 	CHECK(menu.depth == 0);
 }
 
+static void test_window_list_ipc_format(void) {
+	struct curve_window_info wi;
+	memset(&wi, 0, sizeof(wi));
+	wi.id = 42;
+	wi.ws = 2;
+	wi.focused = 1;
+	wi.minimized = 0;
+	wi.maximized = 1;
+	wi.fullscreen = 0;
+	wi.floating = 0;
+	wi.x = 12;
+	wi.y = 46;
+	wi.w = 1256;
+	wi.h = 662;
+	wi.app_id = "org.mozilla firefox\t";
+	wi.title = "Curve Linux\nHome\tTab";
+
+	char line[512];
+	int n = curve_format_window_line(line, sizeof(line), &wi);
+	CHECK(n > 0);
+	CHECK(strstr(line, "id=42 ") != NULL);
+	CHECK(strstr(line, "ws=2 ") != NULL);
+	CHECK(strstr(line, "focused=1 ") != NULL);
+	CHECK(strstr(line, "minimized=0 ") != NULL);
+	CHECK(strstr(line, "maximized=1 ") != NULL);
+	CHECK(strstr(line, "x=12 y=46 w=1256 h=662 ") != NULL);
+	CHECK(strstr(line, "app=org.mozilla_firefox_ ") != NULL);
+	CHECK(strstr(line, "title=Curve Linux Home Tab\n") != NULL);
+	/* Ensure no embedded newline before trailing LF */
+	char *nl = strchr(line, '\n');
+	CHECK(nl != NULL && nl[1] == '\0');
+}
+
 int main(int argc, char *argv[]) {
 	const char *proof_dir = NULL;
 	if (argc >= 3 && strcmp(argv[1], "--dump-proof") == 0) {
@@ -1210,6 +1243,7 @@ int main(int argc, char *argv[]) {
 	test_bar_rendering(proof_dir);
 	test_notif_state_and_tray_menu();
 	test_ipc_formatting();
+	test_window_list_ipc_format();
 	test_brightness_and_power_helpers();
 	test_suspend_wakeup_sanitizer();
 	test_power_ctl_nvidia_and_elogind_delegation();

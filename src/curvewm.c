@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * curvewm - Wayland desktop compositor and hybrid tiling/floating window manager
- * for Curve Linux (0.2.7).
+ * for Curve Linux (0.2.8).
  *
  * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, stb_image,
  * libdbus-1, libxcb, and libxkbcommon.
@@ -2147,6 +2147,40 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 		return;
 	}
 
+	if (strcmp(tok[0], "list-windows") == 0) {
+		char out[16384];
+		size_t off = 0;
+		struct curve_view *v;
+		wl_list_for_each(v, &server->views, link) {
+			if (!v->mapped || v->is_popup) continue;
+			struct curve_window_info wi;
+			memset(&wi, 0, sizeof(wi));
+			wi.id = v->id;
+			wi.ws = v->workspace;
+			wi.focused = v->focused ? 1 : 0;
+			wi.minimized = v->minimized ? 1 : 0;
+			wi.maximized = v->maximized ? 1 : 0;
+			wi.fullscreen = v->fullscreen ? 1 : 0;
+			wi.floating = v->floating ? 1 : 0;
+			wi.x = v->x;
+			wi.y = v->y;
+			wi.w = v->width;
+			wi.h = v->height;
+			wi.app_id = view_app_id_str(v);
+			wi.title = view_title_str(v);
+			char wline[512];
+			int wn = curve_format_window_line(wline, sizeof(wline), &wi);
+			if (wn > 0 && off + (size_t)wn + 8 < sizeof(out)) {
+				memcpy(out + off, wline, (size_t)wn);
+				off += (size_t)wn;
+			}
+		}
+		memcpy(out + off, "END\n", 5);
+		ipc_send_str(cfd, out);
+		close(cfd);
+		return;
+	}
+
 	if (strcmp(tok[0], "status") == 0) {
 		struct curve_status_snapshot st;
 		const char *apps_ptrs[64];
@@ -2238,7 +2272,7 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 				if (v->mapped && v->id == want) { found = v; break; }
 			}
 			if (found) {
-				if (found->minimized) found->minimized = false;
+				if (found->minimized) set_minimized(found, false);
 				if (found->workspace != server->current_ws) switch_workspace(server, found->workspace);
 				else arrange_workspace(server);
 				focus_view(found);
@@ -2257,7 +2291,7 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 				}
 			}
 			if (found) {
-				if (found->minimized) found->minimized = false;
+				if (found->minimized) set_minimized(found, false);
 				if (found->workspace != server->current_ws) switch_workspace(server, found->workspace);
 				else arrange_workspace(server);
 				focus_view(found);
@@ -2267,6 +2301,49 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 			}
 		} else {
 			ipc_send_str(cfd, "ERR invalid_focus\n");
+		}
+	} else if (strcmp(tok[0], "focus-window") == 0 && ntok >= 2) {
+		uint64_t want = strtoull(tok[1], NULL, 0);
+		struct curve_view *v, *found = NULL;
+		wl_list_for_each(v, &server->views, link) {
+			if (v->mapped && v->id == want) { found = v; break; }
+		}
+		if (found) {
+			if (found->minimized) set_minimized(found, false);
+			if (found->workspace != server->current_ws) switch_workspace(server, found->workspace);
+			else arrange_workspace(server);
+			focus_view(found);
+			ipc_send_str(cfd, "OK\n");
+		} else {
+			ipc_send_str(cfd, "ERR not_found\n");
+		}
+	} else if (strcmp(tok[0], "minimize-window") == 0 && ntok >= 2) {
+		uint64_t want = strtoull(tok[1], NULL, 0);
+		struct curve_view *v, *found = NULL;
+		wl_list_for_each(v, &server->views, link) {
+			if (v->mapped && v->id == want) { found = v; break; }
+		}
+		if (found) {
+			bool want_min = !found->minimized;
+			if (ntok >= 3 && strcmp(tok[2], "on") == 0) want_min = true;
+			else if (ntok >= 3 && strcmp(tok[2], "off") == 0) want_min = false;
+			set_minimized(found, want_min);
+			ipc_notify_subscribers(server);
+			ipc_send_str(cfd, "OK\n");
+		} else {
+			ipc_send_str(cfd, "ERR not_found\n");
+		}
+	} else if (strcmp(tok[0], "close-window") == 0 && ntok >= 2) {
+		uint64_t want = strtoull(tok[1], NULL, 0);
+		struct curve_view *v, *found = NULL;
+		wl_list_for_each(v, &server->views, link) {
+			if (v->mapped && v->id == want) { found = v; break; }
+		}
+		if (found) {
+			view_close(found);
+			ipc_send_str(cfd, "OK\n");
+		} else {
+			ipc_send_str(cfd, "ERR not_found\n");
 		}
 	} else if (strcmp(tok[0], "maximize") == 0) {
 		struct curve_view *fv = focused_view(server);
@@ -5955,7 +6032,7 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-	wlr_log(WLR_INFO, "curvewm 0.2.7 running on WAYLAND_DISPLAY=%s (ipc=%s)",
+	wlr_log(WLR_INFO, "curvewm 0.2.8 running on WAYLAND_DISPLAY=%s (ipc=%s)",
 		socket, server.ipc_sock_path);
 	wl_display_run(server.wl_display);
 	server.shutting_down = true;
