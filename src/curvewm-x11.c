@@ -164,6 +164,7 @@ struct x11_wm {
 	int ipc_fd;
 	char ipc_sock_path[256];
 	int ipc_subs[MAX_IPC_SUBS];
+	int ipc_sub_eagain[MAX_IPC_SUBS];
 
 	bool running;
 };
@@ -1479,15 +1480,25 @@ static void ipc_notify_subscribers(struct x11_wm *wm) {
 		int fd = wm->ipc_subs[i];
 		if (fd < 0) continue;
 		ssize_t n = send(fd, json, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT);
-		if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+		if (n == (ssize_t)len) {
+			wm->ipc_sub_eagain[i] = 0;
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (++wm->ipc_sub_eagain[i] >= 8) {
+				close(fd);
+				wm->ipc_subs[i] = -1;
+				wm->ipc_sub_eagain[i] = 0;
+			}
+		} else {
 			close(fd);
 			wm->ipc_subs[i] = -1;
+			wm->ipc_sub_eagain[i] = 0;
 		}
 	}
 }
 
 static void ipc_send_str(int fd, const char *s) {
-	(void)send(fd, s, strlen(s), MSG_NOSIGNAL);
+	if (!s || !*s) return;
+	(void)curve_ipc_send_nonblock(fd, s, strlen(s), 25);
 }
 
 static int parse_ws_arg(int cur, const char *arg) {
@@ -1513,7 +1524,7 @@ static int parse_brightness_arg(int cur, const char *arg) {
 
 static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 	struct pollfd pfd = { .fd = cfd, .events = POLLIN };
-	if (poll(&pfd, 1, 200) <= 0) {
+	if (poll(&pfd, 1, 25) <= 0) {
 		close(cfd);
 		return;
 	}
@@ -1655,9 +1666,13 @@ static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 		char apps_buf[64][64];
 		build_status_snapshot(wm, &st, apps_ptrs, apps_buf);
 		char json[8192];
-		curve_format_status_json(json, sizeof(json), &st);
-		ipc_send_str(cfd, json);
+		int jlen = curve_format_status_json(json, sizeof(json), &st);
+		if (jlen <= 0 || !curve_ipc_send_nonblock(cfd, json, (size_t)jlen, 25)) {
+			close(cfd);
+			return;
+		}
 		wm->ipc_subs[slot] = cfd;
+		wm->ipc_sub_eagain[slot] = 0;
 		return;
 	}
 
@@ -2825,6 +2840,8 @@ int main(int argc, char *argv[]) {
 					int cfd = accept(wm.ipc_fd, NULL, NULL);
 					if (cfd < 0) break;
 					fcntl(cfd, F_SETFD, FD_CLOEXEC);
+					int cfl = fcntl(cfd, F_GETFL, 0);
+					if (cfl >= 0) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
 					ipc_handle_client(&wm, cfd);
 				}
 			}

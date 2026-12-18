@@ -51,6 +51,19 @@ struct xembed_tray *xembed_tray_create(xcb_connection_t *conn, int screen_num,
 	enum xembed_mode mode, uint32_t bg_rgb,
 	void (*on_change)(void *data), void *data);
 
+/*
+ * Same as xembed_tray_create(), with an optional on_window(data, win, owned)
+ * callback fired synchronously before sel_win/container/icon windows are mapped
+ * or reparented (owned=true) and after they are removed/destroyed (owned=false).
+ * Used by the Wayland background XEmbed worker so curvewm's main loop can check
+ * owned XWayland window IDs from a lock-protected set without blocking on XCB.
+ */
+struct xembed_tray *xembed_tray_create_with_hook(xcb_connection_t *conn,
+	int screen_num, enum xembed_mode mode, uint32_t bg_rgb,
+	void (*on_change)(void *data),
+	void (*on_window)(void *data, xcb_window_t win, bool owned),
+	void *data);
+
 /* Release the selection, unembed all icons back to the root window. */
 void xembed_tray_destroy(struct xembed_tray *t);
 

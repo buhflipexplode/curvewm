@@ -6,6 +6,8 @@
 #ifndef CURVE_IPC_PROTO_H
 #define CURVE_IPC_PROTO_H
 
+#include <errno.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -15,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CURVE_MAX_OUTPUTS 16
@@ -50,10 +53,41 @@ static inline void curve_shell_notify_cmd(const char *cmd) {
 	if (plen < sizeof(sa.sun_path)) {
 		memcpy(sa.sun_path, path, plen + 1);
 		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
-			(void)send(fd, cmd, strlen(cmd), MSG_NOSIGNAL);
+			(void)send(fd, cmd, strlen(cmd), MSG_NOSIGNAL | MSG_DONTWAIT);
 		}
 	}
 	close(fd);
+}
+
+/* Bounded non-blocking UNIX socket send so a stalled IPC client can never block the WM. */
+static inline bool curve_ipc_send_nonblock(int fd, const char *buf, size_t len, int timeout_ms) {
+	if (fd < 0 || !buf || len == 0) return false;
+	struct timespec start;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (n > 0) {
+			off += (size_t)n;
+			continue;
+		}
+		if (n < 0 && errno == EINTR) continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			long elapsed = (now.tv_sec - start.tv_sec) * 1000L +
+				(now.tv_nsec - start.tv_nsec) / 1000000L;
+			int rem = timeout_ms - (int)elapsed;
+			if (rem <= 0) return false;
+			struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+			int pr = poll(&pfd, 1, rem);
+			if (pr <= 0) return false;
+			if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+			continue;
+		}
+		return false;
+	}
+	return true;
 }
 
 /* Non-blocking fire-and-forget notification so any desktop/bar/window click collapses the dock */

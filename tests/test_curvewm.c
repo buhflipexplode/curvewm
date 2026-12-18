@@ -1232,6 +1232,37 @@ static void test_window_list_ipc_format(void) {
 	CHECK(nl != NULL && nl[1] == '\0');
 }
 
+static void test_ipc_nonblock_and_stalled_peer(void) {
+	int sv[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+
+	/* Small send succeeds immediately */
+	const char *msg = "OK status\n";
+	CHECK(curve_ipc_send_nonblock(sv[0], msg, strlen(msg), 25) == true);
+	char rbuf[64];
+	ssize_t rn = read(sv[1], rbuf, sizeof(rbuf) - 1);
+	CHECK(rn == (ssize_t)strlen(msg));
+	rbuf[rn] = '\0';
+	CHECK(strcmp(rbuf, msg) == 0);
+
+	/* Fill kernel buffer without peer reading; must time out cleanly <= 100ms */
+	char chunk[4096];
+	memset(chunk, 'A', sizeof(chunk));
+	while (send(sv[0], chunk, sizeof(chunk), MSG_NOSIGNAL | MSG_DONTWAIT) > 0) {
+	}
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	bool sent = curve_ipc_send_nonblock(sv[0], chunk, sizeof(chunk), 25);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
+		(t1.tv_nsec - t0.tv_nsec) / 1000000L;
+	CHECK(sent == false);
+	CHECK(elapsed_ms < 250);
+
+	close(sv[0]);
+	close(sv[1]);
+}
+
 int main(int argc, char *argv[]) {
 	const char *proof_dir = NULL;
 	if (argc >= 3 && strcmp(argv[1], "--dump-proof") == 0) {
@@ -1244,6 +1275,7 @@ int main(int argc, char *argv[]) {
 	test_notif_state_and_tray_menu();
 	test_ipc_formatting();
 	test_window_list_ipc_format();
+	test_ipc_nonblock_and_stalled_peer();
 	test_brightness_and_power_helpers();
 	test_suspend_wakeup_sanitizer();
 	test_power_ctl_nvidia_and_elogind_delegation();

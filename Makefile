@@ -21,6 +21,8 @@ SHARED_SRCS = src/ui_draw.c src/sys_telemetry.c src/layout.c src/bar_render.c sr
 SHARED_HDRS = src/ui_draw.h src/sys_telemetry.h src/layout.h src/bar_render.h src/notif_state.h src/tray_menu.h src/ipc_proto.h src/stb_image.h src/xcursor_file.h
 WM_PILL_SRCS = src/dbus_util.c src/mpris_dbus.c src/app_tray.c src/dbusmenu.c src/tray_icon.c src/xembed_tray.c
 WM_PILL_HDRS = src/dbus_util.h src/mpris_dbus.h src/app_tray.h src/dbusmenu.h src/tray_icon.h src/xembed_tray.h
+WL_EXTRA_SRCS = src/xembed_worker.c
+WL_EXTRA_HDRS = src/xembed_worker.h
 
 TARGETS ?= curvewm curvewm-x11 curvewm-ctl curve-mpris curve-brightness curve-power-ctl yserver-wrap curve-dpms
 GEN_HEADERS = xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
@@ -46,9 +48,9 @@ wlr-output-power-management-unstable-v1-client-protocol.h: $(OUTPUT_POWER_XML)
 wlr-output-power-management-unstable-v1-protocol.c: $(OUTPUT_POWER_XML)
 	$(WAYLAND_SCANNER) private-code $(OUTPUT_POWER_XML) $@
 
-curvewm: src/curvewm.c $(SHARED_SRCS) $(WM_PILL_SRCS) $(SHARED_HDRS) $(WM_PILL_HDRS) xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h wlr-output-power-management-unstable-v1-protocol.h
-	$(CC) $(BASE_CFLAGS) -DWLR_USE_UNSTABLE $$($(PKG_CONFIG) --cflags $(WL_PKGS)) \
-		-o $@ src/curvewm.c $(SHARED_SRCS) $(WM_PILL_SRCS) $(LDFLAGS) $$($(PKG_CONFIG) --libs $(WL_PKGS)) -lm
+curvewm: src/curvewm.c $(SHARED_SRCS) $(WM_PILL_SRCS) $(WL_EXTRA_SRCS) $(SHARED_HDRS) $(WM_PILL_HDRS) $(WL_EXTRA_HDRS) xdg-shell-protocol.h wlr-layer-shell-unstable-v1-protocol.h wlr-output-power-management-unstable-v1-protocol.h
+	$(CC) $(BASE_CFLAGS) -pthread -DWLR_USE_UNSTABLE $$($(PKG_CONFIG) --cflags $(WL_PKGS)) \
+		-o $@ src/curvewm.c $(SHARED_SRCS) $(WM_PILL_SRCS) $(WL_EXTRA_SRCS) $(LDFLAGS) $$($(PKG_CONFIG) --libs $(WL_PKGS)) -pthread -lm
 
 curve-dpms: src/curve-dpms.c wlr-output-power-management-unstable-v1-client-protocol.h wlr-output-power-management-unstable-v1-protocol.c
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags wayland-client) \

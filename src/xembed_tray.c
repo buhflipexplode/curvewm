@@ -64,6 +64,7 @@ struct xembed_tray {
 	uint32_t bg_rgb;
 
 	void (*on_change)(void *data);
+	void (*on_window)(void *data, xcb_window_t win, bool owned);
 	void *cb_data;
 
 	/* Interned protocol atoms. */
@@ -190,6 +191,12 @@ static uint32_t rgb_to_pixel(const struct xembed_tray *t, xcb_visualid_t vis,
 static void notify_change(struct xembed_tray *t) {
 	if (t && t->on_change) {
 		t->on_change(t->cb_data);
+	}
+}
+
+static void notify_window(struct xembed_tray *t, xcb_window_t win, bool owned) {
+	if (t && t->on_window && win != XCB_NONE) {
+		t->on_window(t->cb_data, win, owned);
 	}
 }
 
@@ -467,12 +474,14 @@ static void remove_icon(struct xembed_tray *t, int idx, bool destroyed,
 		xcb_flush(t->conn);
 	}
 
+	xcb_window_t old_win = ic->win;
 	for (int i = idx; i + 1 < t->n_icons; i++) {
 		t->icons[i] = t->icons[i + 1];
 	}
 	t->n_icons--;
 	memset(&t->icons[t->n_icons], 0, sizeof(t->icons[t->n_icons]));
 
+	notify_window(t, old_win, false);
 	if (was_active) {
 		notify_change(t);
 	}
@@ -534,11 +543,13 @@ static void dock_icon(struct xembed_tray *t, xcb_window_t icon_win) {
 
 	bool want_mapped = read_xembed_mapped(t, icon_win);
 
+	notify_window(t, icon_win, true);
 	xcb_void_cookie_t rep_ck = xcb_reparent_window_checked(
 		t->conn, icon_win, embedder, slot_x, slot_y);
 	xcb_generic_error_t *rep_err = xcb_request_check(t->conn, rep_ck);
 	if (rep_err) {
 		free(rep_err);
+		notify_window(t, icon_win, false);
 		xcb_change_save_set(t->conn, XCB_SET_MODE_DELETE, icon_win);
 		if (t->mode == XEMBED_MODE_CAPTURE) free_container_slot(t, slot);
 		return;
@@ -620,6 +631,7 @@ static void drop_all_icons(struct xembed_tray *t, bool reparent_to_root) {
 			xcb_reparent_window(t->conn, ic->win, t->screen->root, 0, 0);
 		}
 		xcb_change_save_set(t->conn, XCB_SET_MODE_DELETE, ic->win);
+		notify_window(t, ic->win, false);
 	}
 	t->n_icons = 0;
 	t->used_slots = 0;
@@ -632,9 +644,11 @@ static void drop_all_icons(struct xembed_tray *t, bool reparent_to_root) {
 
 /* ---------- Public API ---------- */
 
-struct xembed_tray *xembed_tray_create(xcb_connection_t *conn, int screen_num,
-		enum xembed_mode mode, uint32_t bg_rgb,
-		void (*on_change)(void *data), void *data) {
+struct xembed_tray *xembed_tray_create_with_hook(xcb_connection_t *conn,
+		int screen_num, enum xembed_mode mode, uint32_t bg_rgb,
+		void (*on_change)(void *data),
+		void (*on_window)(void *data, xcb_window_t win, bool owned),
+		void *data) {
 	xcb_screen_t *screen = find_screen(conn, screen_num);
 	if (!screen) return NULL;
 
@@ -647,6 +661,7 @@ struct xembed_tray *xembed_tray_create(xcb_connection_t *conn, int screen_num,
 	t->mode = mode;
 	t->bg_rgb = bg_rgb & 0x00FFFFFFu;
 	t->on_change = on_change;
+	t->on_window = on_window;
 	t->cb_data = data;
 
 	/* Verify Composite + Damage extensions before taking the selection. */
@@ -712,6 +727,7 @@ struct xembed_tray *xembed_tray_create(xcb_connection_t *conn, int screen_num,
 
 	/* Create the 1x1 unmapped selection owner window. */
 	t->sel_win = xcb_generate_id(conn);
+	notify_window(t, t->sel_win, true);
 	uint32_t sel_vals[2] = {
 		1u,
 		XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE
@@ -748,6 +764,7 @@ struct xembed_tray *xembed_tray_create(xcb_connection_t *conn, int screen_num,
 		t->container_depth = cdepth;
 
 		t->container = xcb_generate_id(conn);
+		notify_window(t, t->container, true);
 		uint32_t cvals[4] = {
 			back_px,
 			0, /* border_pixel (required when depth != root_depth) */
@@ -766,6 +783,7 @@ struct xembed_tray *xembed_tray_create(xcb_connection_t *conn, int screen_num,
 		xcb_generic_error_t *cw_err = xcb_request_check(conn, cw_ck);
 		if (cw_err) {
 			free(cw_err);
+			notify_window(t, t->container, false);
 			t->container = XCB_NONE;
 			xembed_tray_destroy(t);
 			return NULL;
@@ -811,8 +829,19 @@ struct xembed_tray *xembed_tray_create(xcb_connection_t *conn, int screen_num,
 	return t;
 }
 
+struct xembed_tray *xembed_tray_create(xcb_connection_t *conn, int screen_num,
+		enum xembed_mode mode, uint32_t bg_rgb,
+		void (*on_change)(void *data), void *data) {
+	return xembed_tray_create_with_hook(conn, screen_num, mode, bg_rgb,
+		on_change, NULL, data);
+}
+
 void xembed_tray_destroy(struct xembed_tray *t) {
 	if (!t) return;
+	if (!t->conn || xcb_connection_has_error(t->conn)) {
+		free(t);
+		return;
+	}
 
 	if (t->has_selection && t->sel_win != XCB_NONE) {
 		xcb_get_selection_owner_reply_t *cur = xcb_get_selection_owner_reply(
@@ -830,18 +859,22 @@ void xembed_tray_destroy(struct xembed_tray *t) {
 	drop_all_icons(t, true);
 
 	if (t->container != XCB_NONE) {
-		xcb_composite_unredirect_subwindows(t->conn, t->container,
+		xcb_window_t cw = t->container;
+		xcb_composite_unredirect_subwindows(t->conn, cw,
 			XCB_COMPOSITE_REDIRECT_AUTOMATIC);
-		xcb_destroy_window(t->conn, t->container);
+		xcb_destroy_window(t->conn, cw);
 		t->container = XCB_NONE;
+		notify_window(t, cw, false);
 	}
 	if (t->argb_colormap != XCB_NONE) {
 		xcb_free_colormap(t->conn, t->argb_colormap);
 		t->argb_colormap = XCB_NONE;
 	}
 	if (t->sel_win != XCB_NONE) {
-		xcb_destroy_window(t->conn, t->sel_win);
+		xcb_window_t sw = t->sel_win;
+		xcb_destroy_window(t->conn, sw);
 		t->sel_win = XCB_NONE;
+		notify_window(t, sw, false);
 	}
 	xcb_flush(t->conn);
 	free(t);

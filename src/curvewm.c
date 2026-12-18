@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * curvewm - Wayland desktop compositor and hybrid tiling/floating window manager
- * for Curve Linux (0.2.8).
+ * for Curve Linux (0.2.9).
  *
  * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, stb_image,
  * libdbus-1, libxcb, and libxkbcommon.
@@ -9,6 +9,9 @@
 
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
 #endif
 #ifndef WLR_USE_UNSTABLE
 #define WLR_USE_UNSTABLE 1
@@ -23,7 +26,7 @@
 #include "sys_telemetry.h"
 #include "tray_menu.h"
 #include "ui_draw.h"
-#include "xembed_tray.h"
+#include "xembed_worker.h"
 
 #include <ctype.h>
 #include <drm_fourcc.h>
@@ -44,6 +47,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
@@ -117,6 +121,7 @@ struct curve_pixel_buffer {
 struct curve_ipc_sub {
 	int fd;
 	struct wl_event_source *ev_src;
+	int eagain_count;
 };
 
 struct curve_session_lock;
@@ -171,8 +176,7 @@ struct curve_server {
 	struct app_tray *app_tray;
 	struct wl_event_source *tray_fd_src;
 	int tray_fd;
-	struct xembed_tray *xembed;
-	xcb_connection_t *xembed_conn;
+	struct xembed_worker *xembed_worker;
 	struct wl_event_source *xembed_fd_src;
 	struct notif_watch notif;
 	struct wl_event_source *notif_fd_src;
@@ -470,6 +474,7 @@ static struct curve_xwayland_or *create_xwayland_or(struct curve_server *server,
 		struct wlr_xwayland_surface *xsurface);
 static void xwayland_view_teardown(struct curve_view *view);
 static void xwayland_or_teardown(struct curve_xwayland_or *or);
+static void xwayland_view_refresh_hints(struct curve_view *view, bool relayout);
 
 /* ---------- Custom Pixman-backed wlr_buffer ---------- */
 
@@ -1069,15 +1074,17 @@ static void update_status_bar(struct curve_server *server) {
 		s->attention = (v.status == APP_TRAY_ATTENTION);
 		tray_badge_from_strings(v.title, v.id, s->badge);
 	}
-	int n_xembed = server->xembed ? xembed_tray_count(server->xembed) : 0;
+	struct xembed_worker_snapshot xsnap;
+	int n_xembed = server->xembed_worker
+		? xembed_worker_snapshot(server->xembed_worker, &xsnap) : 0;
 	for (int i = 0; i < n_xembed && n_slots < CURVE_BAR_MAX_TRAY; i++) {
-		int iw = 0, ih = 0;
-		const uint32_t *pix = xembed_tray_icon_pixels(server->xembed, i, &iw, &ih);
 		struct curve_tray_slot *s = &slots[n_slots++];
 		memset(s, 0, sizeof(*s));
-		s->argb = pix;
-		s->w = iw;
-		s->h = ih;
+		if (xsnap.has_pixels[i]) {
+			s->argb = xsnap.pixels[i];
+			s->w = XEMBED_TRAY_ICON_SIZE;
+			s->h = XEMBED_TRAY_ICON_SIZE;
+		}
 		s->native = false;
 		s->badge[0] = 'X';
 		s->badge[1] = '\0';
@@ -1156,11 +1163,6 @@ static void on_tray_change(void *data) {
 	if (server && !server->shutting_down) update_status_bar(server);
 }
 
-static void on_xembed_change(void *data) {
-	struct curve_server *server = data;
-	if (server && !server->shutting_down) update_status_bar(server);
-}
-
 static void sync_mpris_fd(struct curve_server *server);
 static void sync_tray_fd(struct curve_server *server);
 
@@ -1220,35 +1222,31 @@ static void teardown_xembed(struct curve_server *server) {
 		wl_event_source_remove(server->xembed_fd_src);
 		server->xembed_fd_src = NULL;
 	}
-	if (server->xembed) {
-		xembed_tray_destroy(server->xembed);
-		server->xembed = NULL;
-	}
-	if (server->xembed_conn) {
-		xcb_disconnect(server->xembed_conn);
-		server->xembed_conn = NULL;
+	if (server->xembed_worker) {
+		xembed_worker_stop(server->xembed_worker);
+		server->xembed_worker = NULL;
 	}
 }
 
 static int xembed_fd_callback(int fd, uint32_t mask, void *data) {
 	(void)fd;
 	struct curve_server *server = data;
-	if (!server->xembed_conn || !server->xembed) return 0;
-	if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) ||
-			xcb_connection_has_error(server->xembed_conn)) {
+	if (!server->xembed_worker) return 0;
+	bool alive = xembed_worker_drain_notify(server->xembed_worker);
+	xcb_atom_t dlg = xembed_worker_dialog_atom(server->xembed_worker);
+	if (dlg != XCB_ATOM_NONE && server->xwayland_atom_dialog != dlg) {
+		server->xwayland_atom_dialog = dlg;
+		struct curve_view *v;
+		wl_list_for_each(v, &server->views, link) {
+			if (v->type == CURVE_VIEW_XWAYLAND && v->mapped) {
+				xwayland_view_refresh_hints(v, true);
+			}
+		}
+	}
+	if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) || !alive) {
 		teardown_xembed(server);
-		if (!server->shutting_down) update_status_bar(server);
-		return 0;
 	}
-	xcb_generic_event_t *ev;
-	while ((ev = xcb_poll_for_event(server->xembed_conn)) != NULL) {
-		xembed_tray_handle_event(server->xembed, ev);
-		free(ev);
-	}
-	if (xcb_connection_has_error(server->xembed_conn)) {
-		teardown_xembed(server);
-		if (!server->shutting_down) update_status_bar(server);
-	}
+	if (!server->shutting_down) update_status_bar(server);
 	return 0;
 }
 
@@ -1981,6 +1979,7 @@ static void ipc_drop_sub(struct curve_server *server, int idx) {
 		close(server->ipc_subs[idx].fd);
 		server->ipc_subs[idx].fd = -1;
 	}
+	server->ipc_subs[idx].eagain_count = 0;
 }
 
 static int ipc_sub_readable(int fd, uint32_t mask, void *data) {
@@ -2031,14 +2030,22 @@ static void ipc_notify_subscribers(struct curve_server *server) {
 		int fd = server->ipc_subs[i].fd;
 		if (fd < 0) continue;
 		ssize_t n = send(fd, json, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT);
-		if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+		if (n == (ssize_t)len) {
+			server->ipc_subs[i].eagain_count = 0;
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (++server->ipc_subs[i].eagain_count >= 8) {
+				ipc_drop_sub(server, i);
+			}
+		} else {
+			/* Partial write or error: drop so subscriber never reads corrupt JSON */
 			ipc_drop_sub(server, i);
 		}
 	}
 }
 
 static void ipc_send_str(int fd, const char *s) {
-	(void)send(fd, s, strlen(s), MSG_NOSIGNAL);
+	if (!s || !*s) return;
+	(void)curve_ipc_send_nonblock(fd, s, strlen(s), 25);
 }
 
 static int parse_ws_arg(int cur, const char *arg) {
@@ -2065,7 +2072,7 @@ static int parse_brightness_arg(int cur, const char *arg) {
 
 static void ipc_handle_client(struct curve_server *server, int cfd) {
 	struct pollfd pfd = { .fd = cfd, .events = POLLIN };
-	if (poll(&pfd, 1, 200) <= 0) {
+	if (poll(&pfd, 1, 25) <= 0) {
 		close(cfd);
 		return;
 	}
@@ -2219,9 +2226,13 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 		struct curve_output_info out_infos[CURVE_MAX_OUTPUTS];
 		build_status_snapshot(server, &st, apps_ptrs, apps_buf, out_infos);
 		char json[8192];
-		curve_format_status_json(json, sizeof(json), &st);
-		ipc_send_str(cfd, json);
+		int jlen = curve_format_status_json(json, sizeof(json), &st);
+		if (jlen <= 0 || !curve_ipc_send_nonblock(cfd, json, (size_t)jlen, 25)) {
+			close(cfd);
+			return;
+		}
 		server->ipc_subs[slot].fd = cfd;
+		server->ipc_subs[slot].eagain_count = 0;
 		server->ipc_subs[slot].ev_src = wl_event_loop_add_fd(server->event_loop, cfd,
 			WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR,
 			ipc_sub_readable, server);
@@ -2416,7 +2427,7 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 		memset(&np, 0, sizeof(np));
 		bool has_media = server->mpris && mpris_get_now_playing(server->mpris, &np);
 		int n_sni = server->app_tray ? app_tray_count(server->app_tray) : 0;
-		int n_xembed = server->xembed ? xembed_tray_count(server->xembed) : 0;
+		int n_xembed = server->xembed_worker ? xembed_worker_count(server->xembed_worker) : 0;
 		struct curve_output *co = find_curve_output(server, get_active_output(server));
 		struct curve_bar_hitboxes hb;
 		memset(&hb, 0, sizeof(hb));
@@ -2461,8 +2472,8 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 			close(cfd);
 			return;
 		}
-		if (server->xembed) {
-			xembed_tray_set_bg(server->xembed,
+		if (server->xembed_worker) {
+			xembed_worker_set_bg(server->xembed_worker,
 				curve_palette_get(server->theme)->bg_surface & 0x00ffffffu);
 		}
 		update_wallpaper(server);
@@ -2489,6 +2500,8 @@ static int ipc_accept_cb(int fd, uint32_t mask, void *data) {
 			break;
 		}
 		fcntl(cfd, F_SETFD, FD_CLOEXEC);
+		int cfl = fcntl(cfd, F_GETFL, 0);
+		if (cfl >= 0) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
 		ipc_handle_client(server, cfd);
 	}
 	return 0;
@@ -3319,10 +3332,10 @@ static void handle_bar_click(struct curve_server *server,
 			} else if (button == BTN_RIGHT) {
 				app_tray_context_menu(server->app_tray, idx, gx, gy);
 			}
-		} else if (server->xembed && idx >= n_sni) {
+		} else if (server->xembed_worker && idx >= n_sni) {
 			int xidx = idx - n_sni;
 			int xbtn = (button == BTN_LEFT) ? 1 : (button == BTN_MIDDLE ? 2 : 3);
-			xembed_tray_click(server->xembed, xidx, xbtn, gx, gy);
+			xembed_worker_click(server->xembed_worker, xidx, xbtn, gx, gy);
 		}
 		return;
 	}
@@ -3543,10 +3556,10 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
 				int n_sni = server->app_tray ? app_tray_count(server->app_tray) : 0;
 				if (idx >= 0 && idx < n_sni) {
 					app_tray_scroll(server->app_tray, idx, delta, vert);
-				} else if (server->xembed && idx >= n_sni) {
+				} else if (server->xembed_worker && idx >= n_sni) {
 					struct wlr_box obox = {0};
 					get_output_layout_box(server, bar_co->wlr_output, &obox);
-					xembed_tray_click(server->xembed, idx - n_sni,
+					xembed_worker_click(server->xembed_worker, idx - n_sni,
 						delta > 0 ? 4 : 5, obox.x + bx, obox.y + by);
 				}
 				return;
@@ -3624,7 +3637,9 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 		view->mapped = false;
 		view->focused = false;
 		wl_list_remove(&view->link);
+		wl_list_init(&view->link);
 		wl_list_remove(&view->tile_link);
+		wl_list_init(&view->tile_link);
 	}
 	wlr_scene_node_set_enabled(&view->frame_tree->node, false);
 	arrange_workspace(server);
@@ -3684,10 +3699,15 @@ static void xdg_toplevel_set_app_id(struct wl_listener *listener, void *data) {
 static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_view *view = wl_container_of(listener, view, destroy);
+	if (view == view->server->grabbed_view) {
+		reset_cursor_mode(view->server);
+	}
 	if (view->mapped) {
 		view->mapped = false;
 		wl_list_remove(&view->link);
+		wl_list_init(&view->link);
 		wl_list_remove(&view->tile_link);
+		wl_list_init(&view->tile_link);
 	}
 	wl_list_remove(&view->map.link);
 	wl_list_remove(&view->unmap.link);
@@ -5067,18 +5087,10 @@ static void server_xwayland_ready(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct curve_server *server = wl_container_of(listener, server, xwayland_ready);
 	if (!server->xwayland) return;
+	/* Never perform synchronous blocking xcb_*_reply() calls on the Wayland
+	 * compositor main loop thread: _NET_WM_WINDOW_TYPE_DIALOG and CAPTURE-mode
+	 * XEmbed tray management are handled asynchronously by xembed_worker. */
 	server->xwayland_atom_dialog = XCB_ATOM_NONE;
-	xcb_connection_t *xconn = wlr_xwayland_get_xwm_connection(server->xwayland);
-	if (xconn) {
-		const char *aname = "_NET_WM_WINDOW_TYPE_DIALOG";
-		xcb_intern_atom_cookie_t ck =
-			xcb_intern_atom(xconn, 0, (uint16_t)strlen(aname), aname);
-		xcb_intern_atom_reply_t *rep = xcb_intern_atom_reply(xconn, ck, NULL);
-		if (rep) {
-			server->xwayland_atom_dialog = rep->atom;
-			free(rep);
-		}
-	}
 	wlr_xwayland_set_seat(server->xwayland, server->seat);
 	if (server->xwayland->display_name && server->xwayland->display_name[0] != '\0') {
 		setenv("DISPLAY", server->xwayland->display_name, 1);
@@ -5117,29 +5129,20 @@ static void server_xwayland_ready(struct wl_listener *listener, void *data) {
 	}
 	if (server->xwayland->display_name && server->xwayland->display_name[0] != '\0') {
 		teardown_xembed(server);
-		int xscr = 0;
-		server->xembed_conn = xcb_connect(server->xwayland->display_name, &xscr);
-		if (server->xembed_conn && !xcb_connection_has_error(server->xembed_conn)) {
-			uint32_t bg_rgb = curve_palette_get(server->theme)->bg_surface & 0x00ffffffu;
-			server->xembed = xembed_tray_create(server->xembed_conn, xscr,
-				XEMBED_MODE_CAPTURE, bg_rgb, on_xembed_change, server);
-			if (server->xembed) {
-				int xfd = xcb_get_file_descriptor(server->xembed_conn);
-				if (xfd >= 0) {
-					server->xembed_fd_src = wl_event_loop_add_fd(
-						server->event_loop, xfd, WL_EVENT_READABLE,
-						xembed_fd_callback, server);
-				}
-			} else {
-				xcb_disconnect(server->xembed_conn);
-				server->xembed_conn = NULL;
+		uint32_t bg_rgb = curve_palette_get(server->theme)->bg_surface & 0x00ffffffu;
+		server->xembed_worker = xembed_worker_start(
+			server->xwayland->display_name, bg_rgb);
+		if (server->xembed_worker) {
+			int nfd = xembed_worker_notify_fd(server->xembed_worker);
+			if (nfd >= 0) {
+				server->xembed_fd_src = wl_event_loop_add_fd(
+					server->event_loop, nfd,
+					WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR,
+					xembed_fd_callback, server);
 			}
-		} else if (server->xembed_conn) {
-			xcb_disconnect(server->xembed_conn);
-			server->xembed_conn = NULL;
 		}
 	}
-	wlr_log(WLR_INFO, "XWayland ready on DISPLAY=%s",
+	wlr_log(WLR_INFO, "XWayland ready on DISPLAY=%s (async XEmbed worker active)",
 		server->xwayland->display_name ? server->xwayland->display_name : "(none)");
 }
 
@@ -5147,7 +5150,8 @@ static void server_new_xwayland_surface(struct wl_listener *listener, void *data
 	struct curve_server *server = wl_container_of(listener, server, xwayland_new_surface);
 	struct wlr_xwayland_surface *xsurface = data;
 	if (!xsurface) return;
-	if (server->xembed && xembed_tray_owns_window(server->xembed, xsurface->window_id)) {
+	if (server->xembed_worker &&
+			xembed_worker_owns_window(server->xembed_worker, xsurface->window_id)) {
 		return;
 	}
 	xsurface->data = NULL;
@@ -5715,6 +5719,93 @@ static bool start_yserver_rootless(struct curve_server *server) {
 	return true;
 }
 
+/* ---------- Async-Signal-Safe Fatal Crash Diagnostics ---------- */
+
+static void crash_write_str(const char *s) {
+	if (!s) return;
+	size_t n = 0;
+	while (s[n]) n++;
+	if (n > 0) {
+		ssize_t r = write(STDERR_FILENO, s, n);
+		(void)r;
+	}
+}
+
+static void crash_write_hex(uintptr_t v) {
+	char buf[2 + sizeof(uintptr_t) * 2];
+	buf[0] = '0';
+	buf[1] = 'x';
+	static const char hex[] = "0123456789abcdef";
+	for (int i = (int)(sizeof(uintptr_t) * 2) - 1; i >= 0; i--) {
+		buf[2 + i] = hex[v & 0xfu];
+		v >>= 4;
+	}
+	ssize_t r = write(STDERR_FILENO, buf, sizeof(buf));
+	(void)r;
+}
+
+static void crash_write_dec(long v) {
+	char buf[32];
+	int pos = 0;
+	unsigned long uv;
+	if (v < 0) {
+		buf[pos++] = '-';
+		uv = (unsigned long)(-(v + 1)) + 1u;
+	} else {
+		uv = (unsigned long)v;
+	}
+	char tmp[24];
+	int tn = 0;
+	do {
+		tmp[tn++] = (char)('0' + (uv % 10u));
+		uv /= 10u;
+	} while (uv > 0 && tn < (int)sizeof(tmp));
+	while (tn > 0) buf[pos++] = tmp[--tn];
+	ssize_t r = write(STDERR_FILENO, buf, (size_t)pos);
+	(void)r;
+}
+
+static void curvewm_crash_handler(int sig, siginfo_t *info, void *uctx) {
+	crash_write_str("\n=== curvewm FATAL SIGNAL ");
+	crash_write_dec(sig);
+	crash_write_str(" pid=");
+	crash_write_dec((long)getpid());
+	if (info) {
+		crash_write_str(" si_code=");
+		crash_write_dec(info->si_code);
+		crash_write_str(" si_addr=");
+		crash_write_hex((uintptr_t)info->si_addr);
+	}
+#if defined(__x86_64__) && defined(__linux__) && defined(REG_RIP)
+	if (uctx) {
+		const ucontext_t *uc = (const ucontext_t *)uctx;
+		crash_write_str(" rip=");
+		crash_write_hex((uintptr_t)uc->uc_mcontext.gregs[REG_RIP]);
+		crash_write_str(" rsp=");
+		crash_write_hex((uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
+		crash_write_str(" rbp=");
+		crash_write_hex((uintptr_t)uc->uc_mcontext.gregs[REG_RBP]);
+	}
+#else
+	(void)uctx;
+#endif
+	crash_write_str(" ===\n");
+	raise(sig);
+	_exit(128 + sig);
+}
+
+static void install_crash_handlers(void) {
+	static const int sigs[] = { SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL };
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = curvewm_crash_handler;
+	sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+	sigemptyset(&sa.sa_mask);
+	for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+		sigaction(sigs[i], &sa, NULL);
+	}
+}
+
 /* ---------- Entrypoint ---------- */
 
 static void usage(const char *prog) {
@@ -5722,6 +5813,8 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char *argv[]) {
+	setvbuf(stderr, NULL, _IONBF, 0);
+	install_crash_handlers();
 	signal(SIGPIPE, SIG_IGN);
 	wlr_log_init(WLR_INFO, NULL);
 
@@ -6032,12 +6125,18 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-	wlr_log(WLR_INFO, "curvewm 0.2.8 running on WAYLAND_DISPLAY=%s (ipc=%s)",
+	wlr_log(WLR_INFO, "curvewm 0.2.9 running on WAYLAND_DISPLAY=%s (ipc=%s)",
 		socket, server.ipc_sock_path);
 	wl_display_run(server.wl_display);
 	server.shutting_down = true;
 
 	close_tray_menu(&server);
+	if (server.xwayland) {
+		wl_list_remove(&server.xwayland_ready.link);
+		wl_list_remove(&server.xwayland_new_surface.link);
+		wlr_xwayland_destroy(server.xwayland);
+		server.xwayland = NULL;
+	}
 	teardown_xembed(&server);
 	if (server.mpris_fd_src) wl_event_source_remove(server.mpris_fd_src);
 	if (server.tray_fd_src) wl_event_source_remove(server.tray_fd_src);
@@ -6046,12 +6145,6 @@ int main(int argc, char *argv[]) {
 	if (server.mpris) mpris_destroy(server.mpris);
 	notif_watch_fini(&server.notif);
 	ipc_server_fini(&server);
-	if (server.xwayland) {
-		wl_list_remove(&server.xwayland_ready.link);
-		wl_list_remove(&server.xwayland_new_surface.link);
-		wlr_xwayland_destroy(server.xwayland);
-		server.xwayland = NULL;
-	}
 	if (server.yserver_timer) wl_event_source_remove(server.yserver_timer);
 	if (server.yserver_fd_src) wl_event_source_remove(server.yserver_fd_src);
 	if (server.yserver_fd >= 0) close(server.yserver_fd);
