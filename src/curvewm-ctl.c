@@ -25,6 +25,7 @@ static void usage(const char *prog) {
 		"Usage: %s [-s socket] <command> [args...]\n"
 		"Commands:\n"
 		"  status [--json|--kv]\n"
+		"  cursor-pos\n"
 		"  bar-info\n"
 		"  subscribe\n"
 		"  ws <1..10|next|prev>\n"
@@ -126,6 +127,7 @@ int main(int argc, char *argv[]) {
 	bool is_subscribe = (strcmp(cmd, "subscribe") == 0);
 	bool is_status_kv = false;
 	bool is_status_json = false;
+	bool is_single_line_query = (strcmp(cmd, "cursor-pos") == 0);
 
 	char wire[2048];
 	if (strcmp(cmd, "status") == 0) {
@@ -222,6 +224,17 @@ int main(int argc, char *argv[]) {
 		}
 		fclose(fp);
 		return got ? 0 : 1;
+	}
+
+	if (is_single_line_query) {
+		bool got = (fgets(line, sizeof(line), fp) != NULL);
+		fclose(fp);
+		if (got && strncmp(line, "OK", 2) == 0) {
+			fputs(line, stdout);
+			return 0;
+		}
+		if (got) fputs(line, stderr);
+		return 1;
 	}
 
 	/* Mutating command: expect OK or ERR ... */

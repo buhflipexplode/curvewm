@@ -1564,6 +1564,32 @@ static void ipc_handle_client(struct x11_wm *wm, int cfd) {
 		return;
 	}
 
+	if (strcmp(tok[0], "cursor-pos") == 0) {
+		int cx = 0, cy = 0;
+		int ox = 0, oy = 0, ow = wm->screen_w, oh = wm->screen_h;
+		xcb_query_pointer_reply_t *qr = xcb_query_pointer_reply(
+			wm->conn, xcb_query_pointer(wm->conn, wm->root), NULL);
+		if (qr) {
+			cx = qr->root_x;
+			cy = qr->root_y;
+			free(qr);
+		}
+		int oi = output_index_at(wm, cx, cy);
+		if (oi >= 0 && oi < wm->output_count &&
+		    wm->outputs[oi].w > 0 && wm->outputs[oi].h > 0) {
+			ox = wm->outputs[oi].x;
+			oy = wm->outputs[oi].y;
+			ow = wm->outputs[oi].w;
+			oh = wm->outputs[oi].h;
+		}
+		char out_buf[128];
+		snprintf(out_buf, sizeof(out_buf), "OK x=%d y=%d ox=%d oy=%d ow=%d oh=%d\n",
+			cx, cy, ox, oy, ow, oh);
+		ipc_send_str(cfd, out_buf);
+		close(cfd);
+		return;
+	}
+
 	if (strcmp(tok[0], "status") == 0) {
 		struct curve_status_snapshot st;
 		const char *apps_ptrs[64];

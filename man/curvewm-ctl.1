@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: 0BSD
-.Dd December 17, 2026
+.Dd December 18, 2026
 .Dt CURVEWM-CTL 1
 .Os
 .Sh NAME
@@ -38,6 +38,9 @@ Print current workspace, occupied bitmask, layout mode, theme, scrim opacity,
 compositor output brightness, active wallpaper path, multi-monitor output
 geometries, focused window metadata, and running application list as key=value
 lines or single-line JSON.
+.It Ic cursor-pos
+Print the current global pointer coordinates and enclosing output geometry as
+.Ql OK x=X y=Y ox=OX oy=OY ow=OW oh=OH .
 .It Ic subscribe
 Stream one single-line JSON status snapshot immediately and on every subsequent
 state change until disconnected.

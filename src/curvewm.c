@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
  * curvewm - Wayland desktop compositor and hybrid tiling/floating window manager
- * for Curve Linux (0.2.6).
+ * for Curve Linux (0.2.7).
  *
  * Built on wlroots-0.18, wayland-server, pixman-1, fcft, libpng, stb_image,
  * libdbus-1, libxcb, and libxkbcommon.
@@ -2112,6 +2112,37 @@ static void ipc_handle_client(struct curve_server *server, int cfd) {
 	}
 	if (ntok == 0) {
 		ipc_send_str(cfd, "ERR empty\n");
+		close(cfd);
+		return;
+	}
+
+	if (strcmp(tok[0], "cursor-pos") == 0) {
+		int cx = 0, cy = 0;
+		int ox = 0, oy = 0, ow = 1024, oh = 768;
+		if (server->cursor) {
+			cx = (int)server->cursor->x;
+			cy = (int)server->cursor->y;
+		}
+		struct wlr_output *out = NULL;
+		if (server->output_layout && server->cursor) {
+			out = wlr_output_layout_output_at(
+				server->output_layout, server->cursor->x, server->cursor->y);
+		}
+		if (!out) out = get_active_output(server);
+		if (out) {
+			struct wlr_box box = {0};
+			get_output_layout_box(server, out, &box);
+			if (box.width > 0 && box.height > 0) {
+				ox = box.x;
+				oy = box.y;
+				ow = box.width;
+				oh = box.height;
+			}
+		}
+		char out_buf[128];
+		snprintf(out_buf, sizeof(out_buf), "OK x=%d y=%d ox=%d oy=%d ow=%d oh=%d\n",
+			cx, cy, ox, oy, ow, oh);
+		ipc_send_str(cfd, out_buf);
 		close(cfd);
 		return;
 	}
@@ -5924,7 +5955,7 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-	wlr_log(WLR_INFO, "curvewm 0.2.6 running on WAYLAND_DISPLAY=%s (ipc=%s)",
+	wlr_log(WLR_INFO, "curvewm 0.2.7 running on WAYLAND_DISPLAY=%s (ipc=%s)",
 		socket, server.ipc_sock_path);
 	wl_display_run(server.wl_display);
 	server.shutting_down = true;
