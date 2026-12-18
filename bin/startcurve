@@ -4,6 +4,14 @@
 # startcurve - Launch the Curve Linux Wayland desktop session (curvewm).
 set -eu
 
+for _arg in "$@"; do
+	case "$_arg" in
+	-h|--help)
+		exec curvewm -h
+		;;
+	esac
+done
+
 uid=$(id -u)
 ensure_runtime_dir() {
 	d=$1
@@ -58,17 +66,61 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_STARTCURVE_DBUS:-}" ] && c
 	exec dbus-run-session -- "$0" "$@"
 fi
 
+state_dir="${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/curvewm"
+if ! mkdir -p "$state_dir" 2>/dev/null || [ ! -w "$state_dir" ]; then
+	state_dir="$XDG_RUNTIME_DIR"
+fi
+chmod 0700 "$state_dir" 2>/dev/null || :
+log_file="${CURVEWM_LOG_FILE:-$state_dir/curvewm.log}"
+log_enabled=0
+
+rotate_bounded_log() {
+	_lf=$1
+	_max=524288
+	mkdir -p "$(dirname "$_lf")" 2>/dev/null || :
+	if [ -s "$_lf" ]; then
+		tail -c "$_max" "$_lf" >"${_lf}.old" 2>/dev/null || cp -f "$_lf" "${_lf}.old" 2>/dev/null || :
+		chmod 0600 "${_lf}.old" 2>/dev/null || :
+	fi
+	: >"$_lf" 2>/dev/null || return 1
+	chmod 0600 "$_lf" 2>/dev/null || :
+	return 0
+}
+
+cap_bounded_log() {
+	_lf=$1
+	[ -f "$_lf" ] || return 0
+	_sz=$(wc -c <"$_lf" 2>/dev/null || echo 0)
+	if [ "${_sz:-0}" -gt 1048576 ]; then
+		_tmp="${_lf}.cap.$$"
+		{
+			head -c 32768 "$_lf" 2>/dev/null || :
+			printf '\n... [curvewm.log bounded: truncated %s bytes] ...\n' "$_sz"
+			tail -c 524288 "$_lf" 2>/dev/null || :
+		} >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$_lf" 2>/dev/null || rm -f "$_tmp" 2>/dev/null || :
+		chmod 0600 "$_lf" 2>/dev/null || :
+	fi
+}
+
+if rotate_bounded_log "$log_file"; then
+	log_enabled=1
+	printf '=== startcurve session started at %s (pid=%s uid=%s tty=%s) ===\n' \
+		"$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date)" "$$" "$uid" "$(tty 2>/dev/null || echo none)" \
+		>>"$log_file" 2>/dev/null || :
+fi
+
 user_sv_dir="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/service"
 runsvdir_pid=
 _cleanup_done=0
 
 collect_session_pids() {
 	for _p in /proc/[0-9]*; do
-		[ -r "$_p/comm" ] || continue
+		[ -r "$_p/comm" ] && [ -r "$_p/environ" ] || continue
 		_pid=${_p#/proc/}
 		[ "$_pid" != "$$" ] && [ "$_pid" != "${PPID:-0}" ] || continue
 		_owner=$(stat -c %u "$_p" 2>/dev/null || echo "")
 		[ "$_owner" = "$uid" ] || continue
+		tr '\0' '\n' <"$_p/environ" 2>/dev/null | grep -Fqx "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" || continue
 		read -r _comm <"$_p/comm" 2>/dev/null || continue
 		case "$_comm" in
 		curve-shell|xdg-desktop-por*|xdg-document-po*|xdg-permission-*|Xwayland|mako|swayidle|fuzzel|wireplumber|pipewire-pulse|pipewire|runsvdir-user)
@@ -170,12 +222,26 @@ if command -v curve-shell >/dev/null 2>&1; then
 fi
 
 rc=0
-if [ $# -gt 0 ]; then
-	curvewm "$@" || rc=$?
-elif [ -x /etc/curve-welcome.sh ]; then
-	curvewm -s "${autostart}exec foot /etc/curve-welcome.sh" || rc=$?
+if [ "$log_enabled" -eq 1 ]; then
+	if [ $# -gt 0 ]; then
+		curvewm "$@" >>"$log_file" 2>&1 || rc=$?
+	elif [ -x /etc/curve-welcome.sh ]; then
+		curvewm -s "${autostart}exec foot /etc/curve-welcome.sh" >>"$log_file" 2>&1 || rc=$?
+	else
+		curvewm -s "${autostart}exec $TERMINAL" >>"$log_file" 2>&1 || rc=$?
+	fi
+	printf '=== startcurve session exited with rc=%s at %s ===\n' \
+		"$rc" "$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date)" \
+		>>"$log_file" 2>/dev/null || :
+	cap_bounded_log "$log_file"
 else
-	curvewm -s "${autostart}exec $TERMINAL" || rc=$?
+	if [ $# -gt 0 ]; then
+		curvewm "$@" || rc=$?
+	elif [ -x /etc/curve-welcome.sh ]; then
+		curvewm -s "${autostart}exec foot /etc/curve-welcome.sh" || rc=$?
+	else
+		curvewm -s "${autostart}exec $TERMINAL" || rc=$?
+	fi
 fi
 
 cleanup

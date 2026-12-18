@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: 0BSD */
 /*
- * test_curvewm.c - Unit and integration tests for curvewm 0.2.4 shared modules
+ * test_curvewm.c - Unit and integration tests for curvewm 0.2.5 shared modules
  * (ui_draw 4-color semantic palettes & picture wallpapers, sys_telemetry, layout,
  * bar_render 4-color icon rules, ipc_proto, xcursor_file Xcur loader,
- * curve-brightness, and curve-power-ctl S3 wakeup sanitizer).
+ * curve-brightness, curve-power-ctl S3 wakeup sanitizer & elogind/nvidia-sleep.sh
+ * delegation, and startcurve bounded session log rotation).
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -968,6 +969,87 @@ static void test_xcursor_parser_and_shell_hide_ipc(void) {
 	CHECK(system(cdir) == 0);
 }
 
+static void test_power_ctl_nvidia_and_elogind_delegation(void) {
+	if (access("./curve-power-ctl", X_OK) != 0) {
+		return;
+	}
+	char tmp_tmpl[] = "/tmp/curvewm-p31pm-XXXXXX";
+	char *tdir = mkdtemp(tmp_tmpl);
+	CHECK(tdir != NULL);
+
+	char usb_d[300], pci_d[300], acpi_f[300], pstate_f[300], fb_f[300];
+	char nv_proc_f[300], nv_sh_f[300], loginctl_f[300], seats_d[300], trace_f[300];
+	snprintf(usb_d, sizeof(usb_d), "%s/usb", tdir);
+	snprintf(pci_d, sizeof(pci_d), "%s/pci", tdir);
+	snprintf(acpi_f, sizeof(acpi_f), "%s/acpi", tdir);
+	snprintf(pstate_f, sizeof(pstate_f), "%s/power_state", tdir);
+	snprintf(fb_f, sizeof(fb_f), "%s/fb_blank", tdir);
+	snprintf(nv_proc_f, sizeof(nv_proc_f), "%s/nv_suspend_proc", tdir);
+	snprintf(nv_sh_f, sizeof(nv_sh_f), "%s/nvidia-sleep.sh", tdir);
+	snprintf(loginctl_f, sizeof(loginctl_f), "%s/loginctl", tdir);
+	snprintf(seats_d, sizeof(seats_d), "%s/seats", tdir);
+	snprintf(trace_f, sizeof(trace_f), "%s/trace.log", tdir);
+
+	mkdir(usb_d, 0755);
+	mkdir(pci_d, 0755);
+	write_mock_file(acpi_f, "Device\tS-state\t  Status   Sysfs node\n");
+
+	/* 1. elogind running: delegates exclusively to loginctl suspend without touching nv_proc or power_state */
+	mkdir(seats_d, 0755);
+	write_mock_file(pstate_f, "freeze mem\n");
+	write_mock_file(nv_proc_f, "initial\n");
+	char script[1024];
+	snprintf(script, sizeof(script),
+		"#!/bin/sh\nprintf 'loginctl %%s\\n' \"$1\" >> '%s'\nexit 0\n", trace_f);
+	write_mock_file(loginctl_f, script);
+	CHECK(chmod(loginctl_f, 0755) == 0);
+
+	char cmd[2048];
+	snprintf(cmd, sizeof(cmd),
+		"CURVE_PM_TEST_MODE=1 CURVE_USB_SYSFS='%s' CURVE_PCI_SYSFS='%s' CURVE_ACPI_WAKEUP='%s' "
+		"CURVE_ELOGIND_PID_PATH='%s/no.pid' CURVE_ELOGIND_SEATS_PATH='%s' CURVE_LOGINCTL_BIN='%s' "
+		"CURVE_NVIDIA_SUSPEND_PROC='%s' CURVE_NVIDIA_SLEEP_SH='%s' CURVE_POWER_STATE_PATH='%s' "
+		"CURVE_FB0_BLANK_PATH='%s' ./curve-power-ctl suspend",
+		usb_d, pci_d, acpi_f, tdir, seats_d, loginctl_f, nv_proc_f, nv_sh_f, pstate_f, fb_f);
+	CHECK(system(cmd) == 0);
+	assert_mock_line(trace_f, "loginctl suspend");
+	assert_mock_line(nv_proc_f, "initial");
+	assert_mock_line(pstate_f, "freeze mem");
+
+	/* 2. Non-elogind fallback with NVIDIA present: delegates to nvidia-sleep.sh suspend -> power_state -> resume */
+	rmdir(seats_d);
+	unlink(trace_f);
+	write_mock_file(pstate_f, "freeze mem\n");
+	snprintf(script, sizeof(script),
+		"#!/bin/sh\nprintf 'nv-sleep %%s\\n' \"$1\" >> '%s'\nexit 0\n", trace_f);
+	write_mock_file(nv_sh_f, script);
+	CHECK(chmod(nv_sh_f, 0755) == 0);
+	CHECK(system(cmd) == 0);
+	assert_mock_line(nv_proc_f, "initial");
+	assert_mock_line(pstate_f, "mem");
+	FILE *tf = fopen(trace_f, "r");
+	CHECK(tf != NULL);
+	char tbuf[256] = {0};
+	size_t n = fread(tbuf, 1, sizeof(tbuf) - 1, tf);
+	tbuf[n] = '\0';
+	fclose(tf);
+	CHECK(strcmp(tbuf, "nv-sleep suspend\nnv-sleep resume\n") == 0);
+
+	/* 3. Non-elogind fallback when nvidia-sleep.sh suspend fails: aborts S3 entry before writing power_state */
+	unlink(trace_f);
+	write_mock_file(pstate_f, "freeze mem\n");
+	snprintf(script, sizeof(script),
+		"#!/bin/sh\nprintf 'nv-fail %%s\\n' \"$1\" >> '%s'\nexit 1\n", trace_f);
+	write_mock_file(nv_sh_f, script);
+	CHECK(chmod(nv_sh_f, 0755) == 0);
+	CHECK(system(cmd) != 0);
+	assert_mock_line(pstate_f, "freeze mem");
+	assert_mock_line(nv_proc_f, "initial");
+
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tdir);
+	CHECK(system(cmd) == 0);
+}
+
 int main(int argc, char *argv[]) {
 	const char *proof_dir = NULL;
 	if (argc >= 3 && strcmp(argv[1], "--dump-proof") == 0) {
@@ -980,6 +1062,7 @@ int main(int argc, char *argv[]) {
 	test_ipc_formatting();
 	test_brightness_and_power_helpers();
 	test_suspend_wakeup_sanitizer();
+	test_power_ctl_nvidia_and_elogind_delegation();
 	test_xcursor_parser_and_shell_hide_ipc();
 	printf("test_curvewm: %d assertions passed\n", g_pass);
 	return 0;

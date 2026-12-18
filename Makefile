@@ -7,7 +7,7 @@ PKG_CONFIG ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
 CC ?= cc
 
-WL_PKGS = wlroots-0.18 wayland-server xkbcommon pixman-1 fcft libdrm libpng
+WL_PKGS = wlroots-0.18 wayland-server xcb xkbcommon pixman-1 fcft libdrm libpng
 X11_PKGS = xcb xcb-randr xcb-render xcb-keysyms xkbcommon pixman-1 fcft libpng
 TEST_PKGS = pixman-1 fcft libpng
 LAYER_SHELL_XML = protocols/wlr-layer-shell-unstable-v1.xml

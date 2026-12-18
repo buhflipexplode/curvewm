@@ -4,6 +4,15 @@
 # starty - Launch the Curve Linux X11 desktop session (yserver + curvewm-x11).
 set -eu
 
+for _arg in "$@"; do
+	case "$_arg" in
+	-h|--help)
+		echo "Usage: starty [curvewm-x11 options...]"
+		exit 0
+		;;
+	esac
+done
+
 uid=$(id -u)
 ensure_runtime_dir() {
 	d=$1
@@ -60,6 +69,49 @@ command -v yserver >/dev/null 2>&1 || {
 	exit 1
 }
 
+state_dir="${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/curvewm"
+if ! mkdir -p "$state_dir" 2>/dev/null || [ ! -w "$state_dir" ]; then
+	state_dir="$XDG_RUNTIME_DIR"
+fi
+chmod 0700 "$state_dir" 2>/dev/null || :
+log_file="${YSERVER_LOG_FILE:-$state_dir/yserver.log}"
+log_enabled=0
+
+rotate_bounded_log() {
+	_lf=$1
+	_max=524288
+	mkdir -p "$(dirname "$_lf")" 2>/dev/null || :
+	if [ -s "$_lf" ]; then
+		tail -c "$_max" "$_lf" >"${_lf}.old" 2>/dev/null || cp -f "$_lf" "${_lf}.old" 2>/dev/null || :
+		chmod 0600 "${_lf}.old" 2>/dev/null || :
+	fi
+	: >"$_lf" 2>/dev/null || return 1
+	chmod 0600 "$_lf" 2>/dev/null || :
+	return 0
+}
+
+cap_bounded_log() {
+	_lf=$1
+	[ -f "$_lf" ] || return 0
+	_sz=$(wc -c <"$_lf" 2>/dev/null || echo 0)
+	if [ "${_sz:-0}" -gt 1048576 ]; then
+		_tmp="${_lf}.cap.$$"
+		{
+			head -c 32768 "$_lf" 2>/dev/null || :
+			printf '\n... [yserver.log bounded: truncated %s bytes] ...\n' "$_sz"
+			tail -c 524288 "$_lf" 2>/dev/null || :
+		} >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$_lf" 2>/dev/null || rm -f "$_tmp" 2>/dev/null || :
+		chmod 0600 "$_lf" 2>/dev/null || :
+	fi
+}
+
+if rotate_bounded_log "$log_file"; then
+	log_enabled=1
+	printf '=== starty session started at %s (pid=%s uid=%s tty=%s) ===\n' \
+		"$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date)" "$$" "$uid" "$(tty 2>/dev/null || echo none)" \
+		>>"$log_file" 2>/dev/null || :
+fi
+
 disp_file=$(mktemp /tmp/starty-disp.XXXXXX)
 ctrl_fifo=
 holder_pid=
@@ -76,6 +128,9 @@ cleanup() {
 	if [ -n "$yserver_pid" ] && [ -d "/proc/$yserver_pid" ]; then
 		kill "$yserver_pid" 2>/dev/null || :
 		wait "$yserver_pid" 2>/dev/null || :
+	fi
+	if [ "$log_enabled" -eq 1 ]; then
+		cap_bounded_log "$log_file"
 	fi
 }
 trap cleanup EXIT INT TERM
@@ -117,14 +172,26 @@ if [ "$use_wrap" = 1 ]; then
 		exec sleep 2147483647
 	) &
 	holder_pid=$!
-	# shellcheck disable=SC2086
-	/usr/lib/curvewm/yserver-wrap -ctrlfd 4 -displayfd 3 -nolisten tcp $vt_arg ${YSERVER_ARGS:-} \
-		3>"$disp_file" 4<"$ctrl_fifo" &
+	if [ "$log_enabled" -eq 1 ]; then
+		# shellcheck disable=SC2086
+		/usr/lib/curvewm/yserver-wrap -ctrlfd 4 -displayfd 3 -nolisten tcp $vt_arg ${YSERVER_ARGS:-} \
+			>>"$log_file" 2>&1 3>"$disp_file" 4<"$ctrl_fifo" &
+	else
+		# shellcheck disable=SC2086
+		/usr/lib/curvewm/yserver-wrap -ctrlfd 4 -displayfd 3 -nolisten tcp $vt_arg ${YSERVER_ARGS:-} \
+			3>"$disp_file" 4<"$ctrl_fifo" &
+	fi
 	yserver_pid=$!
 else
 	# Start yserver with -displayfd 3 writing the chosen display number into disp_file.
-	# shellcheck disable=SC2086
-	yserver -displayfd 3 -nolisten tcp $vt_arg ${YSERVER_ARGS:-} 3>"$disp_file" &
+	if [ "$log_enabled" -eq 1 ]; then
+		# shellcheck disable=SC2086
+		yserver -displayfd 3 -nolisten tcp $vt_arg ${YSERVER_ARGS:-} \
+			>>"$log_file" 2>&1 3>"$disp_file" &
+	else
+		# shellcheck disable=SC2086
+		yserver -displayfd 3 -nolisten tcp $vt_arg ${YSERVER_ARGS:-} 3>"$disp_file" &
+	fi
 	yserver_pid=$!
 fi
 
@@ -132,6 +199,9 @@ disp_num=
 tries=0
 while [ -z "$disp_num" ] && [ "$tries" -lt 100 ]; do
 	if [ ! -d "/proc/$yserver_pid" ]; then
+		if [ "$log_enabled" -eq 1 ]; then
+			echo "starty: yserver exited before reporting a display number" >>"$log_file" 2>/dev/null || :
+		fi
 		echo "starty: yserver exited before reporting a display number" >&2
 		exit 1
 	fi
@@ -144,6 +214,9 @@ while [ -z "$disp_num" ] && [ "$tries" -lt 100 ]; do
 done
 
 if [ -z "$disp_num" ]; then
+	if [ "$log_enabled" -eq 1 ]; then
+		echo "starty: timed out waiting for yserver displayfd readiness" >>"$log_file" 2>/dev/null || :
+	fi
 	echo "starty: timed out waiting for yserver displayfd readiness" >&2
 	exit 1
 fi

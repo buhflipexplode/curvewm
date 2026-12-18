@@ -618,6 +618,7 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char *argv[]) {
+	signal(SIGPIPE, SIG_IGN);
 	const char *cmd = (argc >= 2) ? argv[1] : "get";
 	if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0) {
 		usage(argv[0]);

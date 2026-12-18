@@ -62,13 +62,51 @@ static bool read_first_line(const char *path, char *buf, size_t cap) {
 	return ok;
 }
 
+static const char *pm_test_env(const char *name) {
+	if (geteuid() != getuid()) return NULL;
+	if (!getenv("CURVE_PM_TEST_MODE")) return NULL;
+	const char *v = getenv(name);
+	return (v && *v) ? v : NULL;
+}
+
+static bool pid_file_alive(const char *path) {
+	char buf[64] = {0};
+	if (!read_first_line(path, buf, sizeof(buf))) return false;
+	long pid = strtol(buf, NULL, 10);
+	if (pid <= 1) return false;
+	return (kill((pid_t)pid, 0) == 0 || errno == EPERM);
+}
+
+static const char *find_loginctl_bin(void) {
+	const char *override = pm_test_env("CURVE_LOGINCTL_BIN");
+	if (override) {
+		return (access(override, X_OK) == 0) ? override : NULL;
+	}
+	if (access("/usr/bin/loginctl", X_OK) == 0) return "/usr/bin/loginctl";
+	if (access("/bin/loginctl", X_OK) == 0) return "/bin/loginctl";
+	return NULL;
+}
+
 static bool elogind_running(void) {
+	const char *pid_path = pm_test_env("CURVE_ELOGIND_PID_PATH");
+	if (!pid_path) pid_path = "/run/elogind.pid";
+	const char *seats_path = pm_test_env("CURVE_ELOGIND_SEATS_PATH");
+	if (!seats_path) seats_path = "/run/systemd/seats";
+
 	struct stat st;
-	if (stat("/run/elogind.pid", &st) == 0 || stat("/run/systemd/seats", &st) == 0) {
-		return access("/usr/bin/loginctl", X_OK) == 0 ||
-			access("/bin/loginctl", X_OK) == 0;
+	if (pid_file_alive(pid_path) || stat(seats_path, &st) == 0) {
+		return find_loginctl_bin() != NULL;
 	}
 	return false;
+}
+
+static void sleep_ms(unsigned int ms) {
+	struct timespec req, rem;
+	req.tv_sec = (time_t)(ms / 1000u);
+	req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+	while (nanosleep(&req, &rem) < 0 && errno == EINTR) {
+		req = rem;
+	}
 }
 
 static int run_wait_argv(char *const argv[]) {
@@ -488,54 +526,103 @@ static int do_suspend_root(void) {
 		sanitize_wakeup_sources();
 		return 0;
 	}
-	sync();
+	const bool test_mode = (pm_test_env("CURVE_POWER_STATE_PATH") != NULL);
+	if (!test_mode) {
+		sync();
+	}
 	sanitize_wakeup_sources();
 
-	int tty_fd = open_console_fd();
-	int orig_vt = detect_active_vt(tty_fd);
-	bool has_nvidia = (access("/proc/driver/nvidia/suspend", W_OK) == 0);
-	bool switched_vt = false;
-	bool nvidia_suspended = false;
-
-	if (has_nvidia) {
-		if (orig_vt > 0 && orig_vt != 7) {
-			switch_to_vt_bounded(tty_fd, 7);
-			switched_vt = true;
-		}
-		if (write_str_file("/proc/driver/nvidia/suspend", "suspend\n")) {
-			nvidia_suspended = true;
-		}
-	}
-
-	bool ok = false;
-	if (getenv("CURVE_PM_DRYRUN")) {
-		ok = true;
-	} else {
-		char states[128] = {0};
-		const char *target = "mem\n";
-		if (read_first_line("/sys/power/state", states, sizeof(states))) {
-			if (strstr(states, "mem") == NULL && strstr(states, "freeze") != NULL) {
-				target = "freeze\n";
+	/*
+	 * 1. When elogind is active, delegate S3 suspend exclusively to loginctl suspend.
+	 *    elogind invokes /usr/lib/elogind/system-sleep/nvidia -> /usr/bin/nvidia-sleep.sh,
+	 *    which performs atomic VT 63 switch + seatd drmDropMaster settle + GPU suspend/resume.
+	 *    curve-power-ctl must NEVER write /proc/driver/nvidia/suspend behind elogind's back.
+	 */
+	if (elogind_running()) {
+		const char *lbin = find_loginctl_bin();
+		if (lbin) {
+			char *largv[] = { (char *)lbin, "suspend", NULL };
+			if (run_wait_argv(largv) == 0) {
+				if (!test_mode) {
+					wake_all_compositor_sessions();
+				}
+				return 0;
 			}
 		}
-		ok = write_str_file("/sys/power/state", target);
 	}
 
-	/* Always restore NVIDIA GPU, unblank fbcon, restore GUI VT, and wake outputs */
-	if (nvidia_suspended) {
-		(void)write_str_file("/proc/driver/nvidia/suspend", "resume\n");
+	/*
+	 * 2. Non-elogind direct fallback path:
+	 *    - If NVIDIA suspend proc interface is present, delegate VT switch + GPU suspend/resume
+	 *      strictly to /usr/bin/nvidia-sleep.sh (never writing /proc/driver/nvidia/suspend raw).
+	 *      Abort S3 entry immediately if nvidia-sleep.sh suspend fails.
+	 *    - On non-NVIDIA KMS systems, switch to VT 63 and settle 300ms so seatd delivers
+	 *      disable_seat (drmDropMaster) before writing /sys/power/state.
+	 */
+	const char *nv_proc = pm_test_env("CURVE_NVIDIA_SUSPEND_PROC");
+	if (!nv_proc) nv_proc = "/proc/driver/nvidia/suspend";
+	const char *nv_sleep_sh = pm_test_env("CURVE_NVIDIA_SLEEP_SH");
+	if (!nv_sleep_sh) nv_sleep_sh = "/usr/bin/nvidia-sleep.sh";
+	const char *power_state_path = pm_test_env("CURVE_POWER_STATE_PATH");
+	if (!power_state_path) power_state_path = "/sys/power/state";
+	const char *fb0_blank_path = pm_test_env("CURVE_FB0_BLANK_PATH");
+	if (!fb0_blank_path) fb0_blank_path = "/sys/class/graphics/fb0/blank";
+
+	char states[128] = {0};
+	const char *target = "mem\n";
+	if (read_first_line(power_state_path, states, sizeof(states))) {
+		if (strstr(states, "mem") == NULL && strstr(states, "freeze") != NULL) {
+			target = "freeze\n";
+		}
 	}
-	(void)write_str_file("/sys/class/graphics/fb0/blank", "0\n");
+
+	if (access(nv_proc, F_OK) == 0) {
+		if (access(nv_sleep_sh, X_OK) != 0) {
+			fprintf(stderr,
+				"curve-power-ctl: missing executable %s; aborting NVIDIA suspend\n",
+				nv_sleep_sh);
+			return 1;
+		}
+		char *sargv[] = { (char *)nv_sleep_sh, "suspend", NULL };
+		if (run_wait_argv(sargv) != 0) {
+			fprintf(stderr,
+				"curve-power-ctl: %s suspend failed; aborting S3 entry\n",
+				nv_sleep_sh);
+			return 1;
+		}
+		bool ok = write_str_file(power_state_path, target);
+		char *rargv[] = { (char *)nv_sleep_sh, "resume", NULL };
+		(void)run_wait_argv(rargv);
+		(void)write_str_file(fb0_blank_path, "0\n");
+		if (!test_mode) {
+			wake_all_compositor_sessions();
+		}
+		return ok ? 0 : 1;
+	}
+
+	int tty_fd = test_mode ? -1 : open_console_fd();
+	int orig_vt = (tty_fd >= 0) ? detect_active_vt(tty_fd) : -1;
+	bool switched_vt = false;
+	if (orig_vt > 0 && orig_vt != 63) {
+		switch_to_vt_bounded(tty_fd, 63);
+		sleep_ms(300);
+		switched_vt = true;
+	}
+
+	bool ok = write_str_file(power_state_path, target);
+	(void)write_str_file(fb0_blank_path, "0\n");
 
 	if (switched_vt && orig_vt > 0) {
 		switch_to_vt_bounded(tty_fd, orig_vt);
+		sleep_ms(100);
 	} else if (tty_fd >= 0 && orig_vt > 0) {
-		/* Re-assert active GUI VT so seatd/DRM master receives immediate wakeup */
 		(void)ioctl(tty_fd, VT_ACTIVATE, orig_vt);
 	}
 	if (tty_fd >= 0) close(tty_fd);
 
-	wake_all_compositor_sessions();
+	if (!test_mode) {
+		wake_all_compositor_sessions();
+	}
 	return ok ? 0 : 1;
 }
 
@@ -643,6 +730,7 @@ static int escalate_nonroot(const char *self, const char *act, const char *arg2)
 }
 
 int main(int argc, char *argv[]) {
+	signal(SIGPIPE, SIG_IGN);
 	if (argc < 2) {
 		usage(argv[0]);
 		return 1;
@@ -668,7 +756,8 @@ int main(int argc, char *argv[]) {
 	}
 
 	if (strcmp(act, "suspend") == 0) {
-		if (geteuid() == 0 || getenv("CURVE_PM_DRYRUN") != NULL) {
+		if (geteuid() == 0 || getenv("CURVE_PM_DRYRUN") != NULL ||
+				pm_test_env("CURVE_POWER_STATE_PATH") != NULL) {
 			return do_suspend_root();
 		}
 		int rc = escalate_nonroot(argv[0], "suspend", NULL);

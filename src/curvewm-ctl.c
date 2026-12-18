@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,6 +95,7 @@ static bool write_all(int fd, const char *buf, size_t len) {
 }
 
 int main(int argc, char *argv[]) {
+	signal(SIGPIPE, SIG_IGN);
 	const char *sock_override = NULL;
 	static const struct option long_opts[] = {
 		{ "socket", required_argument, NULL, 's' },

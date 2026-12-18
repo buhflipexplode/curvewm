@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: 0BSD
-.Dd December 17, 2026
+.Dd December 18, 2026
 .Dt CURVEWM 1
 .Os
 .Sh NAME
@@ -142,6 +142,10 @@ then
 .It Ev XDG_RUNTIME_DIR
 Directory for the Wayland socket and
 .Pa curvewm.sock .
+.It Ev CURVEWM_LOG_FILE
+Override session log file path used by
+.Ic startcurve
+.Pq defaults to Pa ~/.local/state/curvewm/curvewm.log , rotating the previous session log to Pa .old .
 .El
 .Sh EXIT STATUS
 .Ex -std

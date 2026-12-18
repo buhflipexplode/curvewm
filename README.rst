@@ -37,8 +37,10 @@ Features
   and compositor CRTC gamma LUT fallback (wlr_output_state_set_gamma_lut and
   wlr-gamma-control-unstable-v1 on Wayland, xcb_randr_set_crtc_gamma on X11).
 - Hardware power and VT-safe suspend/resume helper (/usr/bin/curve-power-ctl)
-  with DRM session-active CRTC modeset + wake-outputs recovery and
-  ext-session-lock-v1 screen locking (swaylock on Wayland, slock on X11).
+  delegating S3 suspend to elogind / nvidia-sleep.sh, with DRM session-active
+  CRTC modeset + wake-outputs recovery, ext-session-lock-v1 screen locking
+  (swaylock on Wayland, slock on X11), and bounded session logs in
+  ~/.local/state/curvewm/{curvewm,yserver,curvewm-x11}.log.
 
 Building and Testing
 --------------------

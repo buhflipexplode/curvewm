@@ -2018,6 +2018,7 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char *argv[]) {
+	signal(SIGPIPE, SIG_IGN);
 	const char *startup_cmd = NULL;
 	bool no_bar = false;
 	enum { OPT_NO_BAR = 256 };
